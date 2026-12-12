@@ -448,6 +448,82 @@ func TestIndexUsesVersionedAssets(t *testing.T) {
 	}
 }
 
+func TestAdminHistoryAndSession(t *testing.T) {
+	a := testApp(&fakeVerifier{valid: true}, newFakeObjectStore())
+	a.config.BindingDir = t.TempDir()
+	secret := strings.Repeat("a", 40)
+	path := a.config.BindingDir + "/admin"
+	if err := os.WriteFile(path, []byte(secret), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ADMIN_SECRET_FILE", path)
+	var err error
+	a.admin, err = openAdmin(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.lookup = func(context.Context, [32]byte) (int64, error) { return 77, nil }
+	call := func(method, path, body, key string, cookie *http.Cookie, code int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, "https://tc.example"+path, strings.NewReader(body))
+		req.Header.Set("Origin", "https://tc.example")
+		req.Header.Set("X-TC-Admin", "1")
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+			req.Header.Set("X-File-Extension", ".gif")
+		}
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		res := httptest.NewRecorder()
+		a.routes().ServeHTTP(res, req)
+		if res.Code != code {
+			t.Fatalf("%s got %d want %d", path, res.Code, code)
+		}
+		return res
+	}
+	for _, k := range []string{"one", "two"} {
+		call("POST", "/v1/files", "GIF89a", k, nil, 201)
+	}
+	if err = a.admin.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a.admin, err = openAdmin(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.admin.db.Close()
+	now := time.Now().UTC()
+	query := "/admin/usage?from=" + now.Add(-time.Hour).Format(time.RFC3339) + "&to=" + now.Add(time.Hour).Format(time.RFC3339)
+	call("GET", query, "", "one", nil, 401)
+	call("POST", "/admin/login", `{"password":"wrong"}`, "", nil, 401)
+	res := call("POST", "/admin/login", fmt.Sprintf(`{"password":%q}`, secret), "", nil, 200)
+	cookie := res.Result().Cookies()[0]
+	if !cookie.HttpOnly || !cookie.Secure || cookie.Name == sessionCookieName {
+		t.Fatal("unsafe cookie")
+	}
+	call("GET", query, "", "", &http.Cookie{Name: sessionCookieName, Value: cookie.Value}, 401)
+	body := call("GET", query+"&uid=77&kind=image", "", "", cookie, 200).Body.String()
+	if !strings.Contains(body, `"Images":2`) || !strings.Contains(body, `"Current":12`) || strings.Contains(body, rootPrefix) || strings.Contains(body, ownerID("", "one")) {
+		t.Fatal("incorrect report")
+	}
+	for _, suffix := range []string{"&uid=78", "&kind=video"} {
+		if !strings.Contains(call("GET", query+suffix, "", "", cookie, 200).Body.String(), `"rows":{}`) {
+			t.Fatal("filter mismatch")
+		}
+	}
+	if _, err := a.deleteExpired(t.Context(), now.Add(48*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	body = call("GET", query, "", "", cookie, 200).Body.String()
+	if !strings.Contains(body, `"Images":2`) || !strings.Contains(body, `"Current":0`) {
+		t.Fatal("history lost")
+	}
+	call("GET", "/admin/usage?from=bogus", "", "", cookie, 400)
+	call("POST", "/admin/logout", "", "", cookie, 200)
+	call("GET", query, "", "", cookie, 401)
+}
+
 func TestLookupPostgres(t *testing.T) {
 	if os.Getenv("TC_TEST_LOCAL_PG") != "1" {
 		t.Skip("isolated PostgreSQL fixture only")

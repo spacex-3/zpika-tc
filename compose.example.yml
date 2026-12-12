@@ -10,6 +10,7 @@ services:
       MAX_FILES_PER_ACCOUNT: "30"
       MAX_SITE_MB: "5000"
       LOOKUP_DSN_FILE: /run/secrets/lookup_dsn
+      # ADMIN_SECRET_FILE: /run/secrets/admin_secret
       MAX_MB_PER_ACCOUNT: "150"
       OWNER_SECRET_FILE: /run/secrets/owner_secret
       RETENTION_HOURS: "24"
@@ -21,6 +22,7 @@ services:
       R2_ACCESS_KEY_ID_FILE: /run/secrets/r2_access_key_id
       R2_SECRET_ACCESS_KEY_FILE: /run/secrets/r2_secret_access_key
     secrets:
+      # - admin_secret
       - lookup_dsn
       - owner_secret
       - r2_access_key_id
@@ -42,6 +44,8 @@ services:
       start_period: 10s
 
 secrets:
+  # admin_secret:
+  #   file: ./secrets/admin-secret
   lookup_dsn:
     file: ./secrets/lookup-dsn
   owner_secret:

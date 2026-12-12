@@ -227,5 +227,11 @@ func (a *App) storeFiles(ctx context.Context, s *mediaSession, files []incomingF
 		removed++
 	}
 	committed = true
+	if a.admin != nil {
+		if err := a.admin.record(created); err != nil {
+			slog.Error("upload statistics unavailable")
+			a.admin.incomplete.Store(true)
+		}
+	}
 	return uploadResult{created, removed}, nil
 }

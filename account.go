@@ -60,5 +60,10 @@ func (a *App) authenticate(ctx context.Context, key string) (*mediaSession, erro
 	if err = a.bind(identity); err != nil {
 		return nil, errors.New("account binding failed")
 	}
+	if a.admin != nil {
+		if err := a.admin.identify(identity.Owner, uid); err != nil {
+			return nil, errors.New("identity unavailable")
+		}
+	}
 	return identity, nil
 }

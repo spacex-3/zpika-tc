@@ -6,3 +6,6 @@
 *.env
 *.sql
 *.bak
+*.db
+r2.json
+__pycache__/

@@ -69,6 +69,7 @@ type objectStore interface {
 }
 
 type App struct {
+	admin    *adminConsole
 	config   appConfig
 	sessions *sessionManager
 	verifier tokenVerifier
@@ -124,6 +125,14 @@ func main() {
 		os.Exit(1)
 	}
 	cancel()
+	if os.Getenv("ADMIN_SECRET_FILE") != "" {
+		app.admin, err = openAdmin(app)
+		if err != nil {
+			slog.Error("admin initialization failed")
+			os.Exit(1)
+		}
+		defer app.admin.db.Close()
+	}
 	cleanupContext, cancelCleanup := context.WithCancel(context.Background())
 	defer cancelCleanup()
 	go app.cleanupLoop(cleanupContext)
@@ -285,6 +294,9 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, value any) bool {
 
 func (a *App) routes() http.Handler {
 	mux := http.NewServeMux()
+	if a.admin != nil {
+		a.adminRoutes(mux)
+	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
@@ -327,13 +339,13 @@ func (a *App) securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
-var indexPage = sync.OnceValues(func() (string, error) {
-	data, err := webFiles.ReadFile("web/index.html")
+func versionPage(file string, assets ...string) (string, error) {
+	data, err := webFiles.ReadFile("web/" + file)
 	if err != nil {
 		return "", err
 	}
 	page := string(data)
-	for _, name := range []string{"app.js", "styles.css"} {
+	for _, name := range assets {
 		asset, err := webFiles.ReadFile("web/" + name)
 		if err != nil {
 			return "", err
@@ -343,7 +355,9 @@ var indexPage = sync.OnceValues(func() (string, error) {
 		page = strings.ReplaceAll(page, path, fmt.Sprintf("%s?v=%x", path, hash[:8]))
 	}
 	return page, nil
-})
+}
+
+var indexPage = sync.OnceValues(func() (string, error) { return versionPage("index.html", "app.js", "styles.css") })
 
 func (a *App) serveIndex(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {

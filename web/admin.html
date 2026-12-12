@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>图床统计 · ZPika</title>
+<link rel="stylesheet" href="/assets/admin.css">
+<script src="/assets/admin.js" defer></script>
+</head>
+<body>
+<header><nav><a href="/"><b>Z</b>ZPika</a><span>图床管理</span><button id="logout" hidden><svg><use href="/assets/icons.svg#LogOut"/></svg>退出</button></nav></header>
+<main>
+<form id="login" hidden>
+<h1>管理员登录</h1>
+<label>图床管理口令<input type="password" id="password" required autocomplete="current-password"></label>
+<button class="primary">进入后台 <svg><use href="/assets/icons.svg#ArrowRight"/></svg></button>
+</form>
+<p role="alert" id="message"></p>
+<div id="dashboard" hidden>
+<div class="heading"><h1>客户用量</h1><span id="updated"></span><button title="刷新数据" aria-label="刷新数据" id="refresh"><svg><use href="/assets/icons.svg#RefreshCw"/></svg></button></div>
+<form id="filters">
+<label>时间范围<select id="range"><option value="1">今天</option><option value="7">近 7 天</option><option value="30">近 30 天</option><option value="0">自定义</option></select></label>
+<label>开始 · 北京时间<input type="datetime-local" id="from" required></label>
+<label>结束 · 不含该时刻<input type="datetime-local" id="to" required></label>
+<label>客户 ID<input type="text" inputmode="numeric" pattern="[1-9][0-9]*" placeholder="全部客户" id="uid" maxlength="18"></label>
+<label>媒体类型<select id="kind"><option value="">全部类型</option><option value="image">图片</option><option value="video">视频</option><option value="audio">音频</option></select></label>
+<button class="primary">查询</button>
+</form>
+<div id="totals" class="metrics"></div>
+<div class="table">
+<table><thead><tr>
+<th>客户 ID</th><th>图片</th><th>视频</th><th>音频</th>
+<th><button data-sort="Bytes">区间上传量</button></th><th>现存文件</th>
+<th><button data-sort="Current">当前占用</button></th><th><button data-sort="Last">区间最近上传</button></th>
+</tr></thead><tbody id="rows"></tbody></table>
+</div>
+<p id="empty" hidden>所选范围暂无记录</p>
+<p id="note"></p>
+<div class="heading"><h2>存储与免费额度</h2><a href="https://developers.cloudflare.com/r2/pricing/" target="_blank" rel="noreferrer">R2 计费规则 ↗</a></div>
+<div id="storage" class="metrics"></div>
+<p id="stamp"></p>
+<section id="cloud" hidden>
+<div class="heading"><h3>账户每日存储峰值估算</h3><span id="average"></span></div>
+<div id="chart"></div>
+<div class="chart-labels"><span id="start"></span><span id="end"></span></div>
+<div id="budget" class="metrics"></div>
+<p id="method"></p>
+</section>
+</div>
+</main>
+</body>
+</html>
