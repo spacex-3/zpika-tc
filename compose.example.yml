@@ -1,0 +1,41 @@
+services:
+  media:
+    image: ghcr.io/spacex-3/zpika-tc:latest
+    pull_policy: always
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      PUBLIC_ORIGIN: https://tc.example.com
+      TRUST_CLOUDFLARE: "true"
+      NEW_API_SITE_URL: https://api.example.com
+      NEW_API_SITE_LABEL: Example API
+      RETENTION_HOURS: "24"
+      SESSION_HOURS: "4"
+      MAX_UPLOAD_MIB: "95"
+      R2_ENDPOINT: https://account-id.r2.cloudflarestorage.com
+      R2_BUCKET: example-bucket
+      R2_PUBLIC_URL: https://media.example.com
+      R2_ACCESS_KEY_ID_FILE: /run/secrets/r2_access_key_id
+      R2_SECRET_ACCESS_KEY_FILE: /run/secrets/r2_secret_access_key
+    secrets:
+      - r2_access_key_id
+      - r2_secret_access_key
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--header=Host: tc.example.com", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+secrets:
+  r2_access_key_id:
+    file: ./secrets/r2-access-key-id
+  r2_secret_access_key:
+    file: ./secrets/r2-secret-access-key

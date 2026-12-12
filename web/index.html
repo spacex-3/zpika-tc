@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <meta name="description" content="ZPika 临时媒体托管，为生图与视频任务提供可公开访问的参考文件链接。" />
+    <title>ZPika 临时媒体</title>
+    <link rel="stylesheet" href="/assets/styles.css" />
+    <script src="/assets/app.js" defer></script>
+  </head>
+  <body>
+    <div class="page-shell">
+      <header class="site-header">
+        <a class="brand" href="/" aria-label="ZPika 临时媒体首页">
+          <span class="brand-mark" aria-hidden="true">Z</span>
+          <span>
+            <strong>ZPika</strong>
+            <small>临时媒体</small>
+          </span>
+        </a>
+        <div class="header-status">
+          <span class="status-dot" aria-hidden="true"></span>
+          R2 存储服务正常
+        </div>
+      </header>
+
+      <main>
+        <section id="login-view" class="login-layout" aria-labelledby="login-title">
+          <div class="login-intro">
+            <span class="eyebrow">REFERENCE MEDIA</span>
+            <h1 id="login-title">给生成任务一个稳定的参考文件地址</h1>
+            <p>上传图片、视频或音频，获得可供 Seedance、MiniMax、Banana 和 GPT Image 读取的公网链接。</p>
+            <ul class="feature-list">
+              <li><span aria-hidden="true">01</span><div><strong>API Key 验证</strong><small>任意可用的个人 Key 均可登录，Key 不会被保存</small></div></li>
+              <li><span aria-hidden="true">02</span><div><strong>自动过期</strong><small>文件到期后自动从 R2 清理</small></div></li>
+              <li><span aria-hidden="true">03</span><div><strong>直接可用</strong><small>复制链接即可填入参考图、参考视频或音频字段</small></div></li>
+            </ul>
+          </div>
+
+          <form id="login-form" class="card login-card" novalidate>
+            <div class="card-heading">
+              <span class="card-icon" aria-hidden="true">↗</span>
+              <div>
+                <h2>验证访问权限</h2>
+                <p>使用可用的个人 API Key 登录</p>
+              </div>
+            </div>
+
+            <label class="field">
+              <span>站点</span>
+              <span class="input-wrap">
+                <input id="site" name="site" type="url" value="" readonly aria-readonly="true" />
+                <span class="input-badge">HTTPS</span>
+              </span>
+            </label>
+
+            <label class="field">
+              <span>API Key</span>
+              <span class="input-wrap">
+                <input id="api-key" name="api_key" type="password" autocomplete="off" spellcheck="false" placeholder="sk-••••••••••••••••" required />
+                <button id="toggle-key" class="input-action" type="button" aria-label="显示 API Key" aria-pressed="false">显示</button>
+              </span>
+              <small>只用于向站点实时核验，不会写入图床数据库或浏览器存储。</small>
+            </label>
+
+            <div id="login-error" class="inline-error" role="alert" hidden></div>
+            <button id="login-button" class="button primary" type="submit">验证并进入</button>
+            <p class="privacy-note"><span aria-hidden="true">●</span> 访问凭据全程经 HTTPS 传输</p>
+          </form>
+        </section>
+
+        <section id="app-view" class="app-layout" aria-labelledby="upload-title" hidden>
+          <div class="app-toolbar">
+            <div>
+              <span class="eyebrow">MEDIA WORKSPACE</span>
+              <h1 id="upload-title">上传参考文件</h1>
+              <p><span id="session-site">ZPika VIP</span> · 图片 / 视频 / 音频</p>
+            </div>
+            <button id="logout-button" class="button secondary" type="button">退出登录</button>
+          </div>
+
+          <div class="workspace-grid">
+            <section class="card upload-card">
+              <div id="drop-zone" class="drop-zone" tabindex="0" role="button" aria-controls="file-input">
+                <input id="file-input" type="file" accept="image/*,video/*,audio/*" multiple hidden />
+                <div class="upload-symbol" aria-hidden="true">↑</div>
+                <h2>拖入文件，或点击选择</h2>
+                <p>支持常见图片、视频和音频格式</p>
+                <div class="upload-limits">
+                  <span id="max-size-label">单个文件最大 95 MB</span>
+                  <span id="retention-label">保存 24 小时</span>
+                </div>
+              </div>
+              <div id="queue" class="upload-queue" aria-live="polite"></div>
+            </section>
+
+            <aside class="card info-card">
+              <h2>使用方式</h2>
+              <ol>
+                <li><span>1</span><p><strong>上传参考素材</strong><small>等待进度完成并生成公网 URL</small></p></li>
+                <li><span>2</span><p><strong>复制文件链接</strong><small>链接可被模型服务直接下载</small></p></li>
+                <li><span>3</span><p><strong>填入任务参数</strong><small>用于 image_url、video_url 或 audio_url</small></p></li>
+              </ol>
+              <div class="notice"><strong>临时存储</strong><p>请勿上传隐私、违法或需要长期保留的文件。到期后链接将失效。</p></div>
+            </aside>
+          </div>
+
+          <section class="history-section" aria-labelledby="history-title">
+            <div class="section-heading">
+              <div><h2 id="history-title">本次登录的文件</h2><p>仅显示当前会话上传的内容</p></div>
+              <span id="file-count">0 个文件</span>
+            </div>
+            <div id="file-list" class="file-list">
+              <div class="empty-state"><span aria-hidden="true">□</span><p>还没有上传文件</p></div>
+            </div>
+          </section>
+        </section>
+      </main>
+
+      <footer><span>© ZPika</span><span>临时文件托管服务</span></footer>
+    </div>
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  </body>
+</html>
