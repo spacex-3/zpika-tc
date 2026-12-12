@@ -19,38 +19,24 @@
             <small>临时媒体</small>
           </span>
         </a>
-        <div class="header-status">
-          <span class="status-dot" aria-hidden="true"></span>
-          R2 存储服务正常
-        </div>
+        <div class="header-status">图片 · 视频 · 音频</div>
       </header>
 
       <main>
         <section id="login-view" class="login-layout" aria-labelledby="login-title">
-          <div class="login-intro">
-            <span class="eyebrow">REFERENCE MEDIA</span>
-            <h1 id="login-title">给生成任务一个稳定的参考文件地址</h1>
-            <p>上传图片、视频或音频，获得可供 Seedance、MiniMax、Banana 和 GPT Image 读取的公网链接。</p>
-            <ul class="feature-list">
-              <li><span aria-hidden="true">01</span><div><strong>API Key 验证</strong><small>任意可用的个人 Key 均可登录，Key 不会被保存</small></div></li>
-              <li><span aria-hidden="true">02</span><div><strong>自动过期</strong><small>文件到期后自动从 R2 清理</small></div></li>
-              <li><span aria-hidden="true">03</span><div><strong>直接可用</strong><small>复制链接即可填入参考图、参考视频或音频字段</small></div></li>
-            </ul>
-          </div>
-
-          <form id="login-form" class="card login-card" novalidate>
+          <form id="login-form" class="login-card" method="post" action="/api/login">
             <div class="card-heading">
-              <span class="card-icon" aria-hidden="true">↗</span>
+              <span class="card-icon" aria-hidden="true"><svg aria-hidden="true"><use href="/assets/icons.svg#KeyRound"/></svg></span>
               <div>
-                <h2>验证访问权限</h2>
-                <p>使用可用的个人 API Key 登录</p>
+                <h1 id="login-title">ZPika 参考素材图床</h1>
+                <p>使用个人 API Key 登录</p>
               </div>
             </div>
 
             <label class="field">
               <span>站点</span>
               <span class="input-wrap">
-                <input id="site" name="site" type="url" value="" readonly aria-readonly="true" />
+                <input id="site" name="site" type="url" value="https://vip.zpika.com" readonly aria-readonly="true" />
                 <span class="input-badge">HTTPS</span>
               </span>
             </label>
@@ -59,13 +45,13 @@
               <span>API Key</span>
               <span class="input-wrap">
                 <input id="api-key" name="api_key" type="password" autocomplete="off" spellcheck="false" placeholder="sk-••••••••••••••••" required />
-                <button id="toggle-key" class="input-action" type="button" aria-label="显示 API Key" aria-pressed="false">显示</button>
+                <button id="toggle-key" class="input-action" type="button" title="显示或隐藏 API Key" aria-label="显示 API Key" aria-pressed="false"><svg aria-hidden="true"><use href="/assets/icons.svg#Eye"/></svg></button>
               </span>
               <small>只用于向站点实时核验，不会写入图床数据库或浏览器存储。</small>
             </label>
 
             <div id="login-error" class="inline-error" role="alert" hidden></div>
-            <button id="login-button" class="button primary" type="submit">验证并进入</button>
+            <button id="login-button" class="button primary" type="submit" disabled>验证并进入 <svg aria-hidden="true"><use href="/assets/icons.svg#ArrowRight"/></svg></button>
             <p class="privacy-note"><span aria-hidden="true">●</span> 访问凭据全程经 HTTPS 传输</p>
           </form>
         </section>
@@ -73,20 +59,23 @@
         <section id="app-view" class="app-layout" aria-labelledby="upload-title" hidden>
           <div class="app-toolbar">
             <div>
-              <span class="eyebrow">MEDIA WORKSPACE</span>
+
               <h1 id="upload-title">上传参考文件</h1>
               <p><span id="session-site">ZPika VIP</span> · 图片 / 视频 / 音频</p>
             </div>
-            <button id="logout-button" class="button secondary" type="button">退出登录</button>
+            <div class="tools">
+              <button id="docs" class="button secondary"><svg aria-hidden="true"><use href="/assets/icons.svg#Code"/></svg>API 文档</button>
+              <button id="logout-button" class="button secondary"><svg aria-hidden="true"><use href="/assets/icons.svg#LogOut"/></svg>退出</button>
+            </div>
           </div>
 
           <div class="workspace-grid">
-            <section class="card upload-card">
+            <section class="upload-card">
               <div id="drop-zone" class="drop-zone" tabindex="0" role="button" aria-controls="file-input">
                 <input id="file-input" type="file" accept="image/*,video/*,audio/*" multiple hidden />
-                <div class="upload-symbol" aria-hidden="true">↑</div>
+                <div class="upload-symbol" aria-hidden="true"><svg aria-hidden="true"><use href="/assets/icons.svg#CloudUpload"/></svg></div>
                 <h2>拖入文件，或点击选择</h2>
-                <p>支持常见图片、视频和音频格式</p>
+                <p>每批最多 10 个文件</p>
                 <div class="upload-limits">
                   <span id="max-size-label">单个文件最大 95 MB</span>
                   <span id="retention-label">保存 24 小时</span>
@@ -95,27 +84,31 @@
               <div id="queue" class="upload-queue" aria-live="polite"></div>
             </section>
 
-            <aside class="card info-card">
-              <h2>使用方式</h2>
-              <ol>
-                <li><span>1</span><p><strong>上传参考素材</strong><small>等待进度完成并生成公网 URL</small></p></li>
-                <li><span>2</span><p><strong>复制文件链接</strong><small>链接可被模型服务直接下载</small></p></li>
-                <li><span>3</span><p><strong>填入任务参数</strong><small>用于 image_url、video_url 或 audio_url</small></p></li>
-              </ol>
-              <div class="notice"><strong>临时存储</strong><p>请勿上传隐私、违法或需要长期保留的文件。到期后链接将失效。</p></div>
+            <aside class="info-card">
+              <h2>当前 Key 用量</h2>
+              <p id="usage-count"></p><progress id="count-meter" aria-label="文件数"></progress>
+              <p id="usage-size"></p><progress id="size-meter" aria-label="存储量"></progress>
+              <p id="policy"></p>
+              <p class="warning">持有链接即可访问，请勿上传隐私文件。</p>
             </aside>
           </div>
 
           <section class="history-section" aria-labelledby="history-title">
             <div class="section-heading">
-              <div><h2 id="history-title">本次登录的文件</h2><p>仅显示当前会话上传的内容</p></div>
-              <span id="file-count">0 个文件</span>
+              <div><h2 id="history-title">参考文件</h2><p>网页和 API 共用同一份额度</p></div>
+              <button id="refresh" class="button secondary"><svg aria-hidden="true"><use href="/assets/icons.svg#RefreshCw"/></svg>刷新</button>
             </div>
             <div id="file-list" class="file-list">
-              <div class="empty-state"><span aria-hidden="true">□</span><p>还没有上传文件</p></div>
+
             </div>
           </section>
         </section>
+          <dialog id="api-dialog" aria-labelledby="api-title">
+            <div class="section-heading"><h2 id="api-title">图床 API 文档</h2>
+            <button id="close" title="关闭" aria-label="关闭"><svg aria-hidden="true"><use href="/assets/icons.svg#X"/></svg></button></div>
+            <pre id="guide" tabindex="0"></pre>
+            <button id="copy-docs" class="button primary"><svg aria-hidden="true"><use href="/assets/icons.svg#Copy"/></svg>复制完整文档</button>
+          </dialog>
       </main>
 
       <footer><span>© ZPika</span><span>临时文件托管服务</span></footer>

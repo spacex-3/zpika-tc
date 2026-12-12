@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -20,9 +19,12 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
+const siteOrigin = "https://vip.zpika.com"
+const batchLimit = 10
 const sessionCookieName = "__Host-media"
 
 //go:embed web/*
@@ -39,6 +41,9 @@ type appConfig struct {
 	Retention         time.Duration
 	SessionLifetime   time.Duration
 	MaxUploadBytes    int64
+	MaxFiles          int
+	MaxBytes          int64
+	OwnerSecret       string
 	UploadLimit       int
 	UploadWindow      time.Duration
 	CleanupInterval   time.Duration
@@ -56,6 +61,7 @@ type tokenVerifier interface {
 type objectStore interface {
 	Put(ctx context.Context, key, contentType string, size int64, body io.Reader, expiresAt time.Time) error
 	Delete(ctx context.Context, key string) error
+	List(ctx context.Context, owner string) ([]uploadRecord, error)
 	DeleteExpired(ctx context.Context, now time.Time) (int, error)
 	PublicURL(key string) string
 }
@@ -66,6 +72,8 @@ type App struct {
 	verifier tokenVerifier
 	objects  objectStore
 	limiter  *rateLimiter
+	locks    [256]sync.Mutex
+	batches  chan struct{}
 	static   http.Handler
 }
 
@@ -95,7 +103,7 @@ func main() {
 		os.Exit(1)
 	}
 	app := &App{
-		config: config, sessions: newSessionManager(config.SessionLifetime),
+		batches: make(chan struct{}, 2), config: config, sessions: newSessionManager(config.SessionLifetime),
 		verifier: newNewAPIClient(config.SiteURL),
 		objects:  store, limiter: newRateLimiter(), static: http.FileServer(http.FS(staticFS)),
 	}
@@ -119,9 +127,17 @@ func loadConfig() (appConfig, error) {
 	if err != nil {
 		return appConfig{}, fmt.Errorf("PUBLIC_ORIGIN: %w", err)
 	}
-	siteURL, err := canonicalOrigin(os.Getenv("NEW_API_SITE_URL"))
+	maxFiles, err := envInt("MAX_FILES_PER_KEY", 30, 1, 10000)
 	if err != nil {
-		return appConfig{}, fmt.Errorf("NEW_API_SITE_URL: %w", err)
+		return appConfig{}, err
+	}
+	maxMB, err := envInt("MAX_MB_PER_KEY", 150, 1, 100000)
+	if err != nil {
+		return appConfig{}, err
+	}
+	secret, err := readRequiredSecret("OWNER_SECRET_FILE")
+	if err != nil || len(secret) < 32 {
+		return appConfig{}, errors.New("OWNER_SECRET_FILE must contain at least 32 random characters")
 	}
 	retentionHours, err := envInt("RETENTION_HOURS", 24, 1, 24*30)
 	if err != nil {
@@ -154,7 +170,7 @@ func loadConfig() (appConfig, error) {
 	config := appConfig{
 		ListenAddr: envOr("LISTEN_ADDR", ":8080"), PublicOrigin: publicOrigin,
 		AllowedHost: strings.TrimPrefix(publicOrigin, "https://"), TrustCloudflare: envBool("TRUST_CLOUDFLARE", false),
-		CookieSecure: true, SiteURL: siteURL,
+		CookieSecure: true, SiteURL: siteOrigin, MaxFiles: maxFiles, MaxBytes: int64(maxMB) * 1000000, OwnerSecret: secret,
 		SiteLabel: envOr("NEW_API_SITE_LABEL", "ZPika VIP"), Retention: time.Duration(retentionHours) * time.Hour,
 		SessionLifetime: time.Duration(sessionHours) * time.Hour, MaxUploadBytes: int64(maxUploadMiB) << 20,
 		UploadLimit: 60, UploadWindow: time.Hour, CleanupInterval: 15 * time.Minute,
@@ -238,7 +254,7 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, value any) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(value); err != nil {
+	if err := decoder.Decode(value); err != nil || decoder.Decode(new(any)) != io.EOF {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式无效"})
 		return false
 	}
@@ -261,6 +277,9 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("GET /api/files", a.requireSession(a.listFiles))
 	mux.HandleFunc("POST /api/files", a.requireSession(a.uploadFile))
 	mux.HandleFunc("DELETE /api/files", a.requireSession(a.deleteFile))
+	mux.HandleFunc("GET /v1/files", a.requireKey(a.listFiles))
+	mux.HandleFunc("POST /v1/files", a.requireKey(a.uploadFile))
+	mux.HandleFunc("DELETE /v1/files", a.requireKey(a.deleteFile))
 	mux.Handle("GET /assets/", http.StripPrefix("/assets/", a.static))
 	mux.HandleFunc("GET /", a.serveIndex)
 	return a.securityHeaders(mux)
@@ -269,8 +288,8 @@ func (a *App) routes() http.Handler {
 func (a *App) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := r.Host
-		if value, _, found := strings.Cut(host, ":"); found {
-			host = value
+		if h, _, err := net.SplitHostPort(host); err == nil && !strings.Contains(a.config.AllowedHost, ":") {
+			host = h
 		}
 		if a.config.AllowedHost != "" && host != a.config.AllowedHost {
 			http.Error(w, "invalid host", http.StatusBadRequest)
@@ -334,13 +353,14 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	}
 	request.Site = strings.TrimRight(strings.TrimSpace(request.Site), "/")
 	request.APIKey = strings.TrimSpace(request.APIKey)
-	if request.Site != a.config.SiteURL || request.APIKey == "" {
+	if request.Site != a.config.SiteURL || !validKeyFormat(request.APIKey) {
 		a.loginDenied(w)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	valid, err := a.verifier.Verify(ctx, request.Site, request.APIKey)
+	owner := ownerID(a.config.OwnerSecret, request.APIKey)
 	request.APIKey = ""
 	if err != nil {
 		slog.Warn("new-api verification unavailable")
@@ -351,7 +371,7 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 		a.loginDenied(w)
 		return
 	}
-	session, err := a.sessions.Create(ip, time.Now())
+	session, err := a.sessions.Create(owner, time.Now())
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "登录失败，请重试"})
 		return
@@ -397,7 +417,7 @@ func (a *App) requireSession(next func(http.ResponseWriter, *http.Request, *medi
 
 func (a *App) sessionResponse(session *mediaSession) map[string]any {
 	return map[string]any{
-		"authenticated": true, "csrf_token": session.CSRF, "expires_at": session.ExpiresAt.Unix(),
+		"limits": a.limits(), "authenticated": true, "csrf_token": session.CSRF, "expires_at": session.ExpiresAt.Unix(),
 		"site": a.config.SiteURL, "site_label": a.config.SiteLabel,
 		"retention_hours": int(a.config.Retention.Hours()), "max_upload_bytes": a.config.MaxUploadBytes,
 	}
@@ -413,70 +433,6 @@ func (a *App) logout(w http.ResponseWriter, r *http.Request, session *mediaSessi
 		Name: sessionCookieName, Value: "", Path: "/", MaxAge: -1,
 		HttpOnly: true, Secure: a.config.CookieSecure, SameSite: http.SameSiteStrictMode,
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (a *App) uploadFile(w http.ResponseWriter, r *http.Request, session *mediaSession) {
-	if r.ContentLength <= 0 || r.ContentLength > a.config.MaxUploadBytes {
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "文件大小超出限制"})
-		return
-	}
-	if !a.limiter.Allow("upload:"+session.IP, a.config.UploadLimit, a.config.UploadWindow, time.Now()) {
-		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "上传过于频繁，请稍后再试"})
-		return
-	}
-	extension := strings.ToLower(strings.TrimSpace(r.Header.Get("X-File-Extension")))
-	prefix := make([]byte, min(512, int(r.ContentLength)))
-	if _, err := io.ReadFull(r.Body, prefix); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "无法读取文件"})
-		return
-	}
-	contentType, err := validateMedia(extension, r.Header.Get("Content-Type"), prefix)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-		return
-	}
-	expiresAt := time.Now().Add(a.config.Retention).UTC()
-	objectID, err := randomID(18)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "无法创建上传任务"})
-		return
-	}
-	key := fmt.Sprintf("tc/v1/%d/%s%s", expiresAt.Unix(), objectID, extension)
-	body := io.MultiReader(bytes.NewReader(prefix), http.MaxBytesReader(w, r.Body, a.config.MaxUploadBytes-int64(len(prefix))))
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
-	defer cancel()
-	if err := a.objects.Put(ctx, key, contentType, r.ContentLength, body, expiresAt); err != nil {
-		slog.Error("R2 upload failed")
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "上传失败，请稍后重试"})
-		return
-	}
-	record := uploadRecord{Key: key, URL: a.objects.PublicURL(key), ContentType: contentType, Size: r.ContentLength, ExpiresAt: expiresAt}
-	a.sessions.AddUpload(session.ID, record)
-	writeJSON(w, http.StatusCreated, record)
-}
-
-func (a *App) listFiles(w http.ResponseWriter, _ *http.Request, session *mediaSession) {
-	writeJSON(w, http.StatusOK, map[string]any{"items": a.sessions.Uploads(session.ID)})
-}
-
-func (a *App) deleteFile(w http.ResponseWriter, r *http.Request, session *mediaSession) {
-	var request deleteRequest
-	if !decodeJSON(w, r, &request) {
-		return
-	}
-	if !a.sessions.OwnsUpload(session.ID, request.Key) {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "文件不存在"})
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-	if err := a.objects.Delete(ctx, request.Key); err != nil {
-		slog.Error("R2 delete failed")
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "删除失败，请稍后重试"})
-		return
-	}
-	a.sessions.RemoveUpload(session.ID, request.Key)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

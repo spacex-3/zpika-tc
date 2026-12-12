@@ -1,0 +1,223 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+)
+
+func (a *App) limits() map[string]any {
+	return map[string]any{"max_files": a.config.MaxFiles, "max_bytes": a.config.MaxBytes, "batch": batchLimit, "max_upload_bytes": a.config.MaxUploadBytes, "retention_hours": int(a.config.Retention.Hours())}
+}
+
+// Writes and reads for an owner share a lock in the single service replica.
+func (a *App) lockOwner(owner string) func() {
+	lock := &a.locks[owner[0]^owner[1]<<4]
+	lock.Lock()
+	return lock.Unlock
+}
+
+func (a *App) inventory(ctx context.Context, owner string) ([]uploadRecord, int64, error) {
+	items, err := a.objects.List(ctx, owner)
+	if err != nil {
+		return nil, 0, err
+	}
+	now := time.Now()
+	items = slices.DeleteFunc(items, func(i uploadRecord) bool { return !now.Before(i.ExpiresAt) })
+	slices.SortFunc(items, func(i, j uploadRecord) int { return strings.Compare(i.Key, j.Key) })
+	var total int64
+	for _, item := range items {
+		total += item.Size
+	}
+	return items, total, nil
+}
+
+func storageError(w http.ResponseWriter) {
+	slog.Error("storage operation failed")
+	writeJSON(w, 502, map[string]string{"error": "存储服务暂时不可用，请刷新文件列表后重试"})
+}
+
+func (a *App) listFiles(w http.ResponseWriter, r *http.Request, s *mediaSession) {
+	defer a.lockOwner(s.Owner)()
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	items, total, err := a.inventory(ctx, s.Owner)
+	if err != nil {
+		storageError(w)
+		return
+	}
+	slices.Reverse(items)
+	writeJSON(w, 200, map[string]any{"items": items, "used_bytes": total, "limits": a.limits()})
+}
+
+func (a *App) deleteFile(w http.ResponseWriter, r *http.Request, s *mediaSession) {
+	var req deleteRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	parts := uploadKey.FindStringSubmatch(req.Key)
+	if parts == nil || parts[1] != s.Owner {
+		writeJSON(w, 404, map[string]string{"error": "文件不存在"})
+		return
+	}
+	defer a.lockOwner(s.Owner)()
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if err := a.objects.Delete(ctx, req.Key); err != nil {
+		storageError(w)
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+type incomingFile struct {
+	ext, kind string
+	size      int64
+	body      io.Reader
+}
+
+func prepareFile(w http.ResponseWriter, body io.Reader, size int64, ext, kind string) (incomingFile, bool) {
+	prefix := make([]byte, min(512, size))
+	if _, err := io.ReadFull(body, prefix); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "无法读取文件"})
+		return incomingFile{}, false
+	}
+	ext = strings.ToLower(ext)
+	detected, err := validateMedia(ext, kind, prefix)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return incomingFile{}, false
+	}
+	return incomingFile{ext, detected, size, io.MultiReader(bytes.NewReader(prefix), body)}, true
+}
+
+func (a *App) uploadFile(w http.ResponseWriter, r *http.Request, s *mediaSession) {
+	limit := min(a.config.MaxUploadBytes, a.config.MaxBytes)
+	var files []incomingFile
+	multi := mediaType(r.Header.Get("Content-Type")) == "multipart/form-data"
+	if multi {
+		select {
+		case a.batches <- struct{}{}:
+			defer func() { <-a.batches }()
+		default:
+			writeJSON(w, 429, map[string]string{"error": "批量上传繁忙，请稍后重试"})
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, limit+(256<<10))
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "表单无效或请求超出大小限制"})
+			return
+		}
+		defer r.MultipartForm.RemoveAll()
+		parts := r.MultipartForm.File["file"]
+		if len(r.MultipartForm.File) != 1 || len(parts) < 1 || len(parts) > min(batchLimit, a.config.MaxFiles) || len(r.MultipartForm.Value) != 0 {
+			writeJSON(w, 400, map[string]string{"error": "请使用 file 字段，每批 1 至 10 个文件，且不能超过 Key 文件上限"})
+			return
+		}
+		for _, p := range parts {
+			if p.Size <= 0 || p.Size > limit {
+				writeJSON(w, 413, map[string]string{"error": "文件为空或本批文件过大"})
+				return
+			}
+			limit -= p.Size
+			f, err := p.Open()
+			if err != nil {
+				storageError(w)
+				return
+			}
+			defer f.Close()
+			file, ok := prepareFile(w, f, p.Size, filepath.Ext(p.Filename), p.Header.Get("Content-Type"))
+			if !ok {
+				return
+			}
+			files = append(files, file)
+		}
+	} else {
+		if r.ContentLength <= 0 || r.ContentLength > limit {
+			writeJSON(w, 413, map[string]string{"error": "请提供有效的文件长度，且不能超过大小上限"})
+			return
+		}
+		file, ok := prepareFile(w, http.MaxBytesReader(w, r.Body, limit), r.ContentLength, r.Header.Get("X-File-Extension"), r.Header.Get("Content-Type"))
+		if !ok {
+			return
+		}
+		files = append(files, file)
+	}
+	for range files {
+		if !a.limiter.Allow("upload:"+s.Owner, a.config.UploadLimit, a.config.UploadWindow, time.Now()) {
+			writeJSON(w, 429, map[string]string{"error": "上传过于频繁，请稍后再试"})
+			return
+		}
+	}
+	defer a.lockOwner(s.Owner)()
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+	defer cancel()
+	created, removed, err := a.storeFiles(ctx, s.Owner, files)
+	if err != nil {
+		storageError(w)
+		return
+	}
+	if multi {
+		writeJSON(w, 201, map[string]any{"items": created, "removed": removed})
+		return
+	}
+	writeJSON(w, 201, created[0])
+}
+
+// Commit the new objects before evicting older ones. The caller holds the owner lock.
+func (a *App) storeFiles(ctx context.Context, owner string, files []incomingFile) ([]uploadRecord, int, error) {
+	old, total, err := a.inventory(ctx, owner)
+	if err != nil {
+		return nil, 0, err
+	}
+	created := make([]uploadRecord, 0, len(files))
+	committed := false
+	defer func() {
+		if committed || len(created) == 0 {
+			return
+		}
+		rollback, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		for _, item := range created {
+			if err := a.objects.Delete(rollback, item.Key); err != nil {
+				slog.Error("upload rollback failed")
+			}
+		}
+	}()
+	var previous int64
+	for _, file := range files {
+		id, err := randomID(18)
+		if err != nil {
+			return nil, 0, err
+		}
+		now := time.Now().UTC()
+		previous = max(previous+1, now.UnixNano())
+		expiry := now.Add(a.config.Retention).Truncate(time.Second)
+		key := fmt.Sprintf("%s%s/%019d-%d-%s%s", rootPrefix, owner, previous, expiry.Unix(), id, file.ext)
+		if err := a.objects.Put(ctx, key, file.kind, file.size, file.body, expiry); err != nil {
+			return nil, 0, err
+		}
+		total += file.size
+		created = append(created, uploadRecord{Key: key, ContentType: file.kind, Size: file.size, URL: a.objects.PublicURL(key), ExpiresAt: expiry})
+	}
+	removed := 0
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer cancel()
+	for len(old)+len(created) > a.config.MaxFiles || total > a.config.MaxBytes {
+		if err := a.objects.Delete(cleanup, old[0].Key); err != nil {
+			return nil, removed, err
+		}
+		total -= old[0].Size
+		old = old[1:]
+		removed++
+	}
+	committed = true
+	return created, removed, nil
+}

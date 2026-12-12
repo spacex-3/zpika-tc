@@ -1,14 +1,15 @@
 services:
   media:
     image: ghcr.io/spacex-3/zpika-tc:latest
-    pull_policy: always
     restart: unless-stopped
     environment:
       TZ: Asia/Shanghai
       PUBLIC_ORIGIN: https://tc.example.com
-      TRUST_CLOUDFLARE: "true"
-      NEW_API_SITE_URL: https://api.example.com
+      TRUST_CLOUDFLARE: "false"
       NEW_API_SITE_LABEL: Example API
+      MAX_FILES_PER_KEY: "30"
+      MAX_MB_PER_KEY: "150"
+      OWNER_SECRET_FILE: /run/secrets/owner_secret
       RETENTION_HOURS: "24"
       SESSION_HOURS: "4"
       MAX_UPLOAD_MIB: "95"
@@ -18,11 +19,12 @@ services:
       R2_ACCESS_KEY_ID_FILE: /run/secrets/r2_access_key_id
       R2_SECRET_ACCESS_KEY_FILE: /run/secrets/r2_secret_access_key
     secrets:
+      - owner_secret
       - r2_access_key_id
       - r2_secret_access_key
     read_only: true
     tmpfs:
-      - /tmp:size=16m,mode=1777
+      - /tmp:size=220m,mode=1777
     cap_drop:
       - ALL
     security_opt:
@@ -35,6 +37,8 @@ services:
       start_period: 10s
 
 secrets:
+  owner_secret:
+    file: ./secrets/owner-secret
   r2_access_key_id:
     file: ./secrets/r2-access-key-id
   r2_secret_access_key:

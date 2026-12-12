@@ -90,3 +90,12 @@ var extensionsByType = map[string]string{
 	"audio/wav": "|.wav|", "audio/mpeg": "|.mp3|", "audio/aac": "|.aac|", "audio/flac": "|.flac|", "audio/ogg": "|.ogg|", "audio/mp4": "|.m4a|",
 	"video/mp4": "|.mp4|.m4v|", "video/quicktime": "|.mov|", "video/webm": "|.webm|", "video/mpeg": "|.mpg|.mpeg|",
 }
+
+func mimeForExtension(ext string) string {
+	for kind, extensions := range extensionsByType {
+		if strings.Contains(extensions, "|"+ext+"|") {
+			return kind
+		}
+	}
+	return ""
+}

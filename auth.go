@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -22,9 +26,8 @@ type uploadRecord struct {
 type mediaSession struct {
 	ID        string
 	CSRF      string
-	IP        string
+	Owner     string
 	ExpiresAt time.Time
-	Uploads   map[string]uploadRecord
 }
 
 type sessionManager struct {
@@ -37,7 +40,7 @@ func newSessionManager(lifetime time.Duration) *sessionManager {
 	return &sessionManager{lifetime: lifetime, sessions: make(map[string]*mediaSession)}
 }
 
-func (m *sessionManager) Create(ip string, now time.Time) (*mediaSession, error) {
+func (m *sessionManager) Create(owner string, now time.Time) (*mediaSession, error) {
 	id, err := randomID(32)
 	if err != nil {
 		return nil, err
@@ -46,7 +49,7 @@ func (m *sessionManager) Create(ip string, now time.Time) (*mediaSession, error)
 	if err != nil {
 		return nil, err
 	}
-	session := &mediaSession{ID: id, CSRF: csrf, IP: ip, ExpiresAt: now.Add(m.lifetime), Uploads: make(map[string]uploadRecord)}
+	session := &mediaSession{ID: id, CSRF: csrf, Owner: owner, ExpiresAt: now.Add(m.lifetime)}
 	m.mu.Lock()
 	for key, candidate := range m.sessions {
 		if !now.Before(candidate.ExpiresAt) {
@@ -77,56 +80,12 @@ func (m *sessionManager) Delete(id string) {
 	m.mu.Unlock()
 }
 
-func (m *sessionManager) AddUpload(id string, record uploadRecord) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if session := m.sessions[id]; session != nil {
-		if len(session.Uploads) >= 100 {
-			var oldestKey string
-			var oldestTime time.Time
-			for key, item := range session.Uploads {
-				if oldestTime.IsZero() || item.ExpiresAt.Before(oldestTime) {
-					oldestKey, oldestTime = key, item.ExpiresAt
-				}
-			}
-			delete(session.Uploads, oldestKey)
-		}
-		session.Uploads[record.Key] = record
-	}
-}
-
-func (m *sessionManager) Uploads(id string) []uploadRecord {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	items := make([]uploadRecord, 0)
-	if session := m.sessions[id]; session != nil {
-		items = make([]uploadRecord, 0, len(session.Uploads))
-		for _, item := range session.Uploads {
-			if time.Now().Before(item.ExpiresAt) {
-				items = append(items, item)
-			}
-		}
-	}
-	return items
-}
-
-func (m *sessionManager) OwnsUpload(id, key string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	session := m.sessions[id]
-	if session == nil {
-		return false
-	}
-	_, ok := session.Uploads[key]
-	return ok
-}
-
-func (m *sessionManager) RemoveUpload(id, key string) {
-	m.mu.Lock()
-	if session := m.sessions[id]; session != nil {
-		delete(session.Uploads, key)
-	}
-	m.mu.Unlock()
+// Match new-api's optional sk- prefix and channel suffix for quota accounting.
+func ownerID(secret, key string) string {
+	key, _, _ = strings.Cut(strings.TrimPrefix(key, "sk-"), "-")
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(key))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 type rateWindow struct {
@@ -211,19 +170,50 @@ func (c *newAPIClient) Verify(ctx context.Context, site, apiKey string) (bool, e
 		return false, fmt.Errorf("new-api returned status %d", response.StatusCode)
 	}
 	var payload struct {
-		Object string          `json:"object"`
-		Data   json.RawMessage `json:"data"`
+		Object string            `json:"object"`
+		Data   []json.RawMessage `json:"data"`
 	}
-	decoder := json.NewDecoder(io.LimitReader(response.Body, 32<<10))
-	if err := decoder.Decode(&payload); err != nil {
-		return false, errors.New("invalid new-api verification response")
-	}
-	if payload.Object != "list" || payload.Data == nil {
-		return false, errors.New("invalid new-api verification response")
-	}
-	var models []json.RawMessage
-	if err := json.Unmarshal(payload.Data, &models); err != nil {
+	const limit = 4 << 20
+	body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	if err != nil || len(body) > limit || json.Unmarshal(body, &payload) != nil || payload.Object != "list" || payload.Data == nil {
 		return false, errors.New("invalid new-api verification response")
 	}
 	return true, nil
+}
+
+func validKeyFormat(key string) bool {
+	if len(key) == 0 || len(key) > 512 {
+		return false
+	}
+	for _, c := range key {
+		if c <= 32 || c > 126 {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *App) requireKey(next func(http.ResponseWriter, *http.Request, *mediaSession)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ip := a.clientIP(r)
+		if !a.limiter.Allow("api:"+ip, 120, time.Minute, time.Now()) {
+			writeJSON(w, 429, map[string]string{"error": "请求过于频繁"})
+			return
+		}
+		key, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || !validKeyFormat(key) {
+			a.loginDenied(w)
+			return
+		}
+		valid, err := a.verifier.Verify(r.Context(), a.config.SiteURL, key)
+		if err != nil {
+			writeJSON(w, 502, map[string]string{"error": "暂时无法验证 API Key"})
+			return
+		}
+		if !valid {
+			a.loginDenied(w)
+			return
+		}
+		next(w, r, &mediaSession{Owner: ownerID(a.config.OwnerSecret, key)})
+	}
 }

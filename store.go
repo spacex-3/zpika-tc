@@ -53,7 +53,44 @@ func (s *r2Store) Put(ctx context.Context, key, contentType string, size int64, 
 	return err
 }
 
-var uploadKey = regexp.MustCompile(`^tc/v1/[0-9]{10}/[A-Za-z0-9_-]{24}\.[a-z0-9]{2,5}$`)
+const rootPrefix = "tc/v2/"
+
+var uploadKey = regexp.MustCompile(`^tc/v2/([a-f0-9]{64})/[0-9]{19}-([0-9]{10})-[A-Za-z0-9_-]{24}([.][a-z0-9]{2,5})$`)
+
+func (s *r2Store) scan(ctx context.Context, prefix string, visit func(uploadRecord) error) error {
+	pages := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{Bucket: &s.bucket, Prefix: &prefix})
+	for pages.HasMorePages() {
+		page, err := pages.NextPage(ctx)
+		if err != nil {
+			return err
+		}
+		for _, obj := range page.Contents {
+			key := aws.ToString(obj.Key)
+			parts := uploadKey.FindStringSubmatch(key)
+			if parts == nil || !strings.HasPrefix(key, prefix) {
+				continue
+			}
+			expiry, _ := strconv.ParseInt(parts[2], 10, 64)
+			mimeType := mimeForExtension(parts[3])
+			if mimeType == "" {
+				continue
+			}
+			rec := uploadRecord{Key: key, URL: s.PublicURL(key), ContentType: mimeType, Size: aws.ToInt64(obj.Size), ExpiresAt: time.Unix(expiry, 0).UTC()}
+			if err := visit(rec); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+func (s *r2Store) List(ctx context.Context, owner string) ([]uploadRecord, error) {
+	if len(owner) != 64 {
+		return nil, fmt.Errorf("invalid owner")
+	}
+	items := []uploadRecord{}
+	err := s.scan(ctx, rootPrefix+owner+"/", func(item uploadRecord) error { items = append(items, item); return nil })
+	return items, err
+}
 
 func (s *r2Store) Delete(ctx context.Context, key string) error {
 	if !uploadKey.MatchString(key) {
@@ -65,34 +102,17 @@ func (s *r2Store) Delete(ctx context.Context, key string) error {
 
 func (s *r2Store) DeleteExpired(ctx context.Context, now time.Time) (int, error) {
 	deleted := 0
-	var continuation *string
-	for {
-		output, err := s.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-			Bucket: aws.String(s.bucket), Prefix: aws.String("tc/v1/"), ContinuationToken: continuation,
-		})
-		if err != nil {
-			return deleted, err
+	err := s.scan(ctx, rootPrefix, func(item uploadRecord) error {
+		if now.Before(item.ExpiresAt) {
+			return nil
 		}
-		for _, object := range output.Contents {
-			if object.Key == nil || !uploadKey.MatchString(*object.Key) {
-				continue
-			}
-			remainder := strings.TrimPrefix(*object.Key, "tc/v1/")
-			expiryText, _, found := strings.Cut(remainder, "/")
-			expiry, err := strconv.ParseInt(expiryText, 10, 64)
-			if !found || err != nil || now.Unix() < expiry {
-				continue
-			}
-			if err := s.Delete(ctx, *object.Key); err != nil {
-				return deleted, err
-			}
-			deleted++
+		if err := s.Delete(ctx, item.Key); err != nil {
+			return err
 		}
-		if output.IsTruncated == nil || !*output.IsTruncated || output.NextContinuationToken == nil {
-			return deleted, nil
-		}
-		continuation = output.NextContinuationToken
-	}
+		deleted++
+		return nil
+	})
+	return deleted, err
 }
 
 func (s *r2Store) PublicURL(key string) string {
