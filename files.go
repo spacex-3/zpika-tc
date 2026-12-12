@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -24,37 +25,15 @@ func (a *App) lockOwner(owner string) func() {
 	return lock.Unlock
 }
 
-func (a *App) inventory(ctx context.Context, owner string) ([]uploadRecord, int64, error) {
-	items, err := a.objects.List(ctx, owner)
-	if err != nil {
-		return nil, 0, err
-	}
-	now := time.Now()
-	items = slices.DeleteFunc(items, func(i uploadRecord) bool { return !now.Before(i.ExpiresAt) })
-	slices.SortFunc(items, func(i, j uploadRecord) int { return strings.Compare(i.Key, j.Key) })
-	var total int64
-	for _, item := range items {
-		total += item.Size
-	}
-	return items, total, nil
-}
-
 func storageError(w http.ResponseWriter) {
 	slog.Error("storage operation failed")
 	writeJSON(w, 502, map[string]string{"error": "存储服务暂时不可用，请刷新文件列表后重试"})
 }
 
 func (a *App) listFiles(w http.ResponseWriter, r *http.Request, s *mediaSession) {
-	defer a.lockOwner(s.Owner)()
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	defer cancel()
-	items, total, err := a.inventory(ctx, s.Owner)
-	if err != nil {
-		storageError(w)
-		return
-	}
-	slices.Reverse(items)
-	writeJSON(w, 200, map[string]any{"items": items, "used_bytes": total, "limits": a.limits()})
+	defer a.lockOwner(s.Account)()
+	items, total := a.quota.inventory(s)
+	writeJSON(w, 200, map[string]any{"items": visible(items, s.Owner), "used_bytes": total, "used_files": len(items), "limits": a.limits()})
 }
 
 func (a *App) deleteFile(w http.ResponseWriter, r *http.Request, s *mediaSession) {
@@ -67,14 +46,15 @@ func (a *App) deleteFile(w http.ResponseWriter, r *http.Request, s *mediaSession
 		writeJSON(w, 404, map[string]string{"error": "文件不存在"})
 		return
 	}
-	defer a.lockOwner(s.Owner)()
+	defer a.lockOwner(s.Account)()
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	if err := a.objects.Delete(ctx, req.Key); err != nil {
+	if err := a.removeObject(ctx, req.Key); err != nil {
 		storageError(w)
 		return
 	}
-	writeJSON(w, 200, map[string]bool{"ok": true})
+	items, total := a.quota.inventory(s)
+	writeJSON(w, 200, map[string]any{"ok": true, "used_files": len(items), "used_bytes": total})
 }
 
 type incomingFile struct {
@@ -118,7 +98,7 @@ func (a *App) uploadFile(w http.ResponseWriter, r *http.Request, s *mediaSession
 		defer r.MultipartForm.RemoveAll()
 		parts := r.MultipartForm.File["file"]
 		if len(r.MultipartForm.File) != 1 || len(parts) < 1 || len(parts) > min(batchLimit, a.config.MaxFiles) || len(r.MultipartForm.Value) != 0 {
-			writeJSON(w, 400, map[string]string{"error": "请使用 file 字段，每批 1 至 10 个文件，且不能超过 Key 文件上限"})
+			writeJSON(w, 400, map[string]string{"error": "请使用 file 字段，每批 1 至 10 个文件，且不能超过账号文件上限"})
 			return
 		}
 		for _, p := range parts {
@@ -151,15 +131,19 @@ func (a *App) uploadFile(w http.ResponseWriter, r *http.Request, s *mediaSession
 		files = append(files, file)
 	}
 	for range files {
-		if !a.limiter.Allow("upload:"+s.Owner, a.config.UploadLimit, a.config.UploadWindow, time.Now()) {
+		if !a.limiter.Allow("upload:"+s.Account, a.config.UploadLimit, a.config.UploadWindow, time.Now()) {
 			writeJSON(w, 429, map[string]string{"error": "上传过于频繁，请稍后再试"})
 			return
 		}
 	}
-	defer a.lockOwner(s.Owner)()
+	defer a.lockOwner(s.Account)()
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
-	result, err := a.storeFiles(ctx, s.Owner, files)
+	result, err := a.storeFiles(ctx, s, files)
+	if errors.Is(err, errSiteFull) {
+		writeJSON(w, 507, map[string]string{"error": "图床空间已满，请稍后再试"})
+		return
+	}
 	if err != nil {
 		storageError(w)
 		return
@@ -170,28 +154,35 @@ func (a *App) uploadFile(w http.ResponseWriter, r *http.Request, s *mediaSession
 	}
 	if r.URL.Path == "/api/files" {
 		// Reuse the inventory under the owner lock, avoiding another R2 list request.
-		slices.Reverse(result.retained)
+		items, total := a.quota.inventory(s)
 		writeJSON(w, 201, struct {
 			uploadRecord
-			Items []uploadRecord `json:"items"`
-		}{result.created[0], append(result.created, result.retained...)})
+			Items     []uploadRecord `json:"items"`
+			UsedBytes int64          `json:"used_bytes"`
+			UsedFiles int            `json:"used_files"`
+		}{result.created[0], visible(items, s.Owner), total, len(items)})
 		return
 	}
 	writeJSON(w, 201, result.created[0])
 }
 
 type uploadResult struct {
-	created, retained []uploadRecord
-	removed           int
+	created []uploadRecord
+	removed int
 }
 
 // Commit the new objects before evicting older ones. The caller holds the owner lock.
-func (a *App) storeFiles(ctx context.Context, owner string, files []incomingFile) (uploadResult, error) {
-	old, total, err := a.inventory(ctx, owner)
-	if err != nil {
-		return uploadResult{}, err
+func (a *App) storeFiles(ctx context.Context, s *mediaSession, files []incomingFile) (uploadResult, error) {
+	old, total := a.quota.inventory(s)
+	var size int64
+	for _, file := range files {
+		size += file.size
+	}
+	if !a.quota.reserve(size, a.config.SiteBytes) {
+		return uploadResult{}, errSiteFull
 	}
 	created := make([]uploadRecord, 0, len(files))
+	defer func() { a.quota.commit(size, created) }()
 	committed := false
 	defer func() {
 		if committed || len(created) == 0 {
@@ -199,11 +190,13 @@ func (a *App) storeFiles(ctx context.Context, owner string, files []incomingFile
 		}
 		rollback, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		for _, item := range created {
+		created = slices.DeleteFunc(created, func(item uploadRecord) bool {
 			if err := a.objects.Delete(rollback, item.Key); err != nil {
 				slog.Error("upload rollback failed")
+				return false
 			}
-		}
+			return true
+		})
 	}()
 	var previous int64
 	for _, file := range files {
@@ -214,18 +207,19 @@ func (a *App) storeFiles(ctx context.Context, owner string, files []incomingFile
 		now := time.Now().UTC()
 		previous = max(previous+1, now.UnixNano())
 		expiry := now.Add(a.config.Retention).Truncate(time.Second)
-		key := fmt.Sprintf("%s%s/%019d-%d-%s%s", rootPrefix, owner, previous, expiry.Unix(), id, file.ext)
+		key := fmt.Sprintf("%s%s/%019d-%d-%s%s", rootPrefix, s.Owner, previous, expiry.Unix(), id, file.ext)
+		created = append(created, uploadRecord{Key: key, ContentType: file.kind, Size: file.size, URL: a.objects.PublicURL(key), ExpiresAt: expiry})
+		// Include ambiguous writes in rollback, e.g. when the R2 response was lost.
 		if err := a.objects.Put(ctx, key, file.kind, file.size, file.body, expiry); err != nil {
 			return uploadResult{}, err
 		}
 		total += file.size
-		created = append(created, uploadRecord{Key: key, ContentType: file.kind, Size: file.size, URL: a.objects.PublicURL(key), ExpiresAt: expiry})
 	}
 	removed := 0
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
 	for len(old)+len(created) > a.config.MaxFiles || total > a.config.MaxBytes {
-		if err := a.objects.Delete(cleanup, old[0].Key); err != nil {
+		if err := a.removeObject(cleanup, old[0].Key); err != nil {
 			return uploadResult{}, err
 		}
 		total -= old[0].Size
@@ -233,7 +227,5 @@ func (a *App) storeFiles(ctx context.Context, owner string, files []incomingFile
 		removed++
 	}
 	committed = true
-	now := time.Now()
-	old = slices.DeleteFunc(old, func(i uploadRecord) bool { return !now.Before(i.ExpiresAt) })
-	return uploadResult{created, old, removed}, nil
+	return uploadResult{created, removed}, nil
 }

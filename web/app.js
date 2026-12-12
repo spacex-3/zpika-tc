@@ -22,7 +22,7 @@ curl -sS ${auth} -F "file=@image.png" -F "file=@clip.mp4" "${url}"
 
 2. 查询文件和用量
 curl -sS ${auth} "${url}"
-GET 返回 items（最新在前）、used_bytes（字节）和 limits。
+GET 返回当前 Key 的 items（最新在前）、账号合计 used_files（文件数）、used_bytes（字节）和 limits。
 
 3. 删除文件
 curl -sS -X DELETE ${auth} -H "Content-Type: application/json" --data '{"key":"替换为 items 中的 key"}' "${url}"
@@ -30,10 +30,10 @@ curl -sS -X DELETE ${auth} -H "Content-Type: application/json" --data '{"key":"�
 
 限制
 每批最多 ${Math.min(limits.batch,limits.max_files)} 个文件，文件合计最多 ${Math.min(limits.max_upload_bytes,limits.max_bytes)} 字节。大文件请分批。支持 JPG、PNG、WebP、GIF、AVIF、HEIC、HEIF、MP4、MOV、M4V、WebM、MPEG、MPG、MP3、WAV、OGG、M4A、AAC 和 FLAC。
-每个 Key 共 ${limits.max_files} 个文件、${limits.max_bytes/1e6} MB，超过任一上限时从最早上传的文件开始删除。保存 ${limits.retention_hours} 小时。链接公开，请勿上传隐私文件。
+同一账号的所有 Key 共用  ${limits.max_files} 个文件、${limits.max_bytes/1e6} MB，超过任一上限时从最早上传的文件开始删除。保存 ${limits.retention_hours} 小时。链接公开，请勿上传隐私文件。
 
 错误
-400 格式或批次无效，401 Key 无效，404 无权访问，413 文件过大，429 请稍后重试，502 上游暂不可用。错误信息见 error。网络中断或服务异常时先查询列表，避免重复上传触发清理。`;
+400 格式或批次无效，401 Key 无效，404 无权访问，413 文件过大，429 请稍后重试，502 上游暂不可用，507 图床空间已满。错误信息见 error。网络中断或服务异常时先查询列表，避免重复上传触发清理。`;
 }
 
 $('docs').onclick = () => $('api-dialog').showModal();
@@ -52,11 +52,12 @@ $('refresh').onclick = () => loadFiles().catch(e => showToast(e.message));
 
 function updateUsage() {
   const {max_bytes, max_files} = state.session.limits;
-  const size = state.files.reduce((sum,item) => sum + item.size, 0);
-  $('usage-count').textContent = '文件数　' + state.files.length + ' / ' + max_files;
+  const count = state.usage?.used_files ?? state.files.length;
+  const size = state.usage?.used_bytes ?? state.files.reduce((sum,item) => sum + item.size, 0);
+  $('usage-count').textContent = '文件数　' + count + ' / ' + max_files;
   $('usage-size').textContent = '存储量　' + (size/1e6).toFixed(2) + ' / ' + max_bytes/1e6 + ' MB';
   $('count-meter').max = max_files;
-  $('count-meter').value = state.files.length;
+  $('count-meter').value = count;
   $('size-meter').max = max_bytes;
   $('size-meter').value = size;
 }
@@ -106,6 +107,7 @@ async function api(path, options = {}) {
 
 function showLogin() {
   state.session = null;
+  state.usage = null;
   state.batch?.request?.abort();
   state.batch = null;
   state.files = [];
@@ -121,7 +123,7 @@ function showLogin() {
 function showApp(session) {
   state.session = session;
   $('guide').textContent = guide(session.limits);
-  $('policy').textContent = `文件保存 ${session.retention_hours} 小时。文件数或容量超限时，自动删除最早上传的文件，直到两项都符合限制。`;
+  $('policy').textContent = `文件保存 ${session.retention_hours} 小时。同一账号的所有 Key 共用额度。超限时，自动删除账号中最早上传的文件，直到两项都符合限制。`;
   updateUsage();
   elements.loginView.hidden = true;
   elements.appView.hidden = false;
@@ -241,6 +243,7 @@ async function loadFiles() {
   const revision = ++state.revision;
   const payload = await api('/api/files');
   if (active !== state.session || revision !== state.revision) return;
+  state.usage = payload;
   state.files = payload.items || [];
   renderFiles();
 }
@@ -250,13 +253,14 @@ async function deleteFile(item, button) {
   const active = state.session;
   button.disabled = true;
   try {
-    await api('/api/files', {
+    const result = await api('/api/files', {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ key: item.key }),
     });
     if(active !== state.session) return;
     state.revision++;
+    state.usage = result;
     state.files = state.files.filter((candidate) => candidate.key !== item.key);
     renderFiles();
     showToast('文件已删除');
@@ -355,6 +359,7 @@ async function uploadFiles(fileList) {
         const result = await uploadOne(file, view, batch, report);
         if (active !== state.session) return;
         state.revision++;
+        state.usage = result;
         state.files = result.items || [result, ...state.files];
         refresh = !result.items;
         renderFiles();

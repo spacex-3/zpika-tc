@@ -84,11 +84,15 @@ func (s *r2Store) scan(ctx context.Context, prefix string, visit func(uploadReco
 	return nil
 }
 func (s *r2Store) List(ctx context.Context, owner string) ([]uploadRecord, error) {
-	if len(owner) != 64 {
+	if owner != "" && len(owner) != 64 {
 		return nil, fmt.Errorf("invalid owner")
 	}
 	items := []uploadRecord{}
-	err := s.scan(ctx, rootPrefix+owner+"/", func(item uploadRecord) error { items = append(items, item); return nil })
+	prefix := rootPrefix
+	if owner != "" {
+		prefix += owner + "/"
+	}
+	err := s.scan(ctx, prefix, func(item uploadRecord) error { items = append(items, item); return nil })
 	return items, err
 }
 
@@ -98,21 +102,6 @@ func (s *r2Store) Delete(ctx context.Context, key string) error {
 	}
 	_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)})
 	return err
-}
-
-func (s *r2Store) DeleteExpired(ctx context.Context, now time.Time) (int, error) {
-	deleted := 0
-	err := s.scan(ctx, rootPrefix, func(item uploadRecord) error {
-		if now.Before(item.ExpiresAt) {
-			return nil
-		}
-		if err := s.Delete(ctx, item.Key); err != nil {
-			return err
-		}
-		deleted++
-		return nil
-	})
-	return deleted, err
 }
 
 func (s *r2Store) PublicURL(key string) string {

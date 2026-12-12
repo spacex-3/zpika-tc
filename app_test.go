@@ -3,6 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"os"
+
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -63,8 +67,8 @@ func (s *fakeObjectStore) List(_ context.Context, owner string) ([]uploadRecord,
 	defer s.mu.Unlock()
 	out := []uploadRecord{}
 	for key, data := range s.objects {
-		if strings.HasPrefix(key, rootPrefix+owner+"/") {
-			out = append(out, uploadRecord{Key: key, Size: int64(len(data)), ContentType: s.types[key], ExpiresAt: time.Now().Add(time.Hour)})
+		if owner == "" || strings.HasPrefix(key, rootPrefix+owner+"/") {
+			out = append(out, uploadRecord{Key: key, URL: s.PublicURL(key), Size: int64(len(data)), ContentType: s.types[key], ExpiresAt: time.Now().Add(time.Hour)})
 		}
 	}
 	return out, nil
@@ -79,8 +83,11 @@ func (s *fakeObjectStore) PublicURL(key string) string {
 }
 
 func testApp(verifier tokenVerifier, store objectStore) *App {
-	return &App{
-		batches: make(chan struct{}, 2), config: appConfig{MaxFiles: 30, MaxBytes: 150000000,
+	a := &App{
+		lookup: func(_ context.Context, d [32]byte) (int64, error) {
+			return int64(binary.BigEndian.Uint32(d[:])) + 1, nil
+		},
+		batches: make(chan struct{}, 2), config: appConfig{SiteBytes: 5000000000, MaxFiles: 30, MaxBytes: 150000000,
 			PublicOrigin: "https://tc.example", AllowedHost: "tc.example", CookieSecure: true,
 			SiteURL: "https://api.example", SiteLabel: "Test API",
 			Retention: 24 * time.Hour, SessionLifetime: 4 * time.Hour, MaxUploadBytes: 95 << 20,
@@ -89,6 +96,10 @@ func testApp(verifier tokenVerifier, store objectStore) *App {
 		sessions: newSessionManager(4 * time.Hour), verifier: verifier, objects: store,
 		limiter: newRateLimiter(), static: http.NotFoundHandler(),
 	}
+	if err := a.rebuild(context.Background()); err != nil {
+		panic(err)
+	}
+	return a
 }
 
 func TestLoginCreatesSessionWithoutKeepingAPIKeyInResponse(t *testing.T) {
@@ -139,7 +150,7 @@ func TestLoginUsesGenericFailureForInvalidAPIKey(t *testing.T) {
 func TestAuthenticatedUploadValidatesContentAndStoresExactBytes(t *testing.T) {
 	store := newFakeObjectStore()
 	app := testApp(&fakeVerifier{valid: true}, store)
-	session, err := app.sessions.Create(ownerID("", "sample"), time.Now())
+	session, err := app.sessions.Create(ownerID("", "sample"), "sample", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +186,7 @@ func TestBrowserUploadReturnsCurrentInventory(t *testing.T) {
 	store := newFakeObjectStore()
 	app := testApp(&fakeVerifier{valid: true}, store)
 	app.config.MaxFiles = 2
-	session, err := app.sessions.Create(ownerID("", "sample"), time.Now())
+	session, err := app.sessions.Create(ownerID("", "sample"), "sample", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,7 +296,7 @@ func TestKeyQuotaAndIsolation(t *testing.T) {
 	if len(store.objects) != 2 || store.objects[last.Key] == nil || store.objects[other.Key] == nil || store.objects[third.Key] != nil {
 		t.Fatal("wrong size eviction after restart")
 	}
-	session, err := a.sessions.Create(ownerID("", "sk-one"), time.Now())
+	session, err := a.sessions.Create(ownerID("", "sk-one"), "account", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -342,11 +353,106 @@ func TestModelListAndExpiry(t *testing.T) {
 	}
 	m := newSessionManager(time.Hour)
 	now := time.Now()
-	session, err := m.Create("owner", now)
+	session, err := m.Create("owner", "account", now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := m.Get(session.ID, now.Add(time.Hour)); ok {
 		t.Fatal("expired session accepted")
+	}
+}
+
+func TestAccountQuotaAndIsolation(t *testing.T) {
+	store := newFakeObjectStore()
+	dir := t.TempDir()
+	a := testApp(&fakeVerifier{valid: true}, store)
+	a.config.BindingDir = dir
+	a.config.MaxFiles = 2
+	a.config.MaxBytes = 12
+	a.lookup = func(_ context.Context, d [32]byte) (int64, error) {
+		switch d {
+		case sha256.Sum256([]byte("first")), sha256.Sum256([]byte("second")):
+			return 3, nil
+		case sha256.Sum256([]byte("other")):
+			return 4, nil
+		case sha256.Sum256([]byte("failed")):
+			return 0, context.Canceled
+		}
+		return 0, nil
+	}
+	call := func(method, key, body string, status int) string {
+		t.Helper()
+		req := httptest.NewRequest(method, "https://tc.example/v1/files", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer sk-"+key)
+		req.Header.Set("X-File-Extension", ".gif")
+		res := httptest.NewRecorder()
+		a.routes().ServeHTTP(res, req)
+		if res.Code != status {
+			t.Fatalf("%s got %d want %d", method, res.Code, status)
+		}
+		return res.Body.String()
+	}
+	call("GET", "unknown", "", 401)
+	call("GET", "failed", "", 502)
+	var one, two uploadRecord
+	if json.Unmarshal([]byte(call("POST", "first", "GIF89a", 201)), &one) != nil {
+		t.Fatal("first upload")
+	}
+	if json.Unmarshal([]byte(call("POST", "second", "GIF89a", 201)), &two) != nil {
+		t.Fatal("second upload")
+	}
+	call("POST", "other", "GIF89a", 201)
+	call("DELETE", "second", fmt.Sprintf(`{"key":%q}`, one.Key), 404)
+	lookup := a.lookup
+	cfg := a.config
+	a = testApp(&fakeVerifier{valid: true}, store)
+	a.lookup = lookup
+	a.config = cfg
+	a.quota = quotaIndex{}
+	if err := a.rebuild(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	body := call("GET", "second", "", 200)
+	if strings.Contains(body, one.Key) || !strings.Contains(body, two.Key) || !strings.Contains(body, `"used_bytes":12`) || !strings.Contains(body, `"used_files":2`) {
+		t.Fatal("incorrect account inventory")
+	}
+	call("POST", "second", "GIF89a", 201)
+	if store.objects[one.Key] != nil || store.objects[two.Key] == nil {
+		t.Fatal("wrong eviction")
+	}
+	call("POST", "first", "GIF89ax", 201)
+	if len(store.objects) != 2 || store.objects[two.Key] != nil || a.quota.used != 13 {
+		t.Fatal("size eviction")
+	}
+	a.config.SiteBytes = 18
+	call("POST", "other", "GIF89a", 507)
+	if a.quota.used != 13 || a.quota.reserved != 0 {
+		t.Fatal("site budget breached")
+	}
+	a.config.UploadLimit = 2
+	call("POST", "second", "GIF89a", 429)
+	n, err := a.deleteExpired(t.Context(), time.Now().Add(48*time.Hour))
+	if err != nil || n != 2 || a.quota.used != 0 {
+		t.Fatal("expired capacity not recovered")
+	}
+}
+
+func TestLookupPostgres(t *testing.T) {
+	if os.Getenv("TC_TEST_LOCAL_PG") != "1" {
+		t.Skip("isolated PostgreSQL fixture only")
+	}
+	db, err := openLookup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for k, want := range map[string]int64{"testnew": 21, "testsecond": 21, "testother": 22, "testgone": 0, "missing": 0} {
+		got, err := db.lookup(t.Context(), sha256.Sum256([]byte(k)))
+		if err != nil || got != want {
+			t.Fatalf("lookup got %d want %d error %v", got, want, err)
+		}
+	}
+	if _, err = db.Exec("SELECT user_id FROM public.tokens LIMIT 0"); err == nil {
+		t.Fatal("direct table access allowed")
 	}
 }

@@ -1,3 +1,8 @@
 /.env
 /secrets/
 /zpika-media
+/bindings/
+/compose.override.yaml
+*.env
+*.sql
+*.bak

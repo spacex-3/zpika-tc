@@ -27,6 +27,7 @@ type mediaSession struct {
 	ID        string
 	CSRF      string
 	Owner     string
+	Account   string
 	ExpiresAt time.Time
 }
 
@@ -40,7 +41,7 @@ func newSessionManager(lifetime time.Duration) *sessionManager {
 	return &sessionManager{lifetime: lifetime, sessions: make(map[string]*mediaSession)}
 }
 
-func (m *sessionManager) Create(owner string, now time.Time) (*mediaSession, error) {
+func (m *sessionManager) Create(owner, account string, now time.Time) (*mediaSession, error) {
 	id, err := randomID(32)
 	if err != nil {
 		return nil, err
@@ -49,7 +50,7 @@ func (m *sessionManager) Create(owner string, now time.Time) (*mediaSession, err
 	if err != nil {
 		return nil, err
 	}
-	session := &mediaSession{ID: id, CSRF: csrf, Owner: owner, ExpiresAt: now.Add(m.lifetime)}
+	session := &mediaSession{ID: id, CSRF: csrf, Owner: owner, Account: account, ExpiresAt: now.Add(m.lifetime)}
 	m.mu.Lock()
 	for key, candidate := range m.sessions {
 		if !now.Before(candidate.ExpiresAt) {
@@ -83,6 +84,10 @@ func (m *sessionManager) Delete(id string) {
 // Match new-api's optional sk- prefix and channel suffix for quota accounting.
 func ownerID(secret, key string) string {
 	key, _, _ = strings.Cut(strings.TrimPrefix(key, "sk-"), "-")
+	return fingerprint(secret, key)
+}
+
+func fingerprint(secret, key string) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(key))
 	return hex.EncodeToString(mac.Sum(nil))
@@ -205,15 +210,15 @@ func (a *App) requireKey(next func(http.ResponseWriter, *http.Request, *mediaSes
 			a.loginDenied(w)
 			return
 		}
-		valid, err := a.verifier.Verify(r.Context(), a.config.SiteURL, key)
+		identity, err := a.authenticate(r.Context(), key)
 		if err != nil {
 			writeJSON(w, 502, map[string]string{"error": "暂时无法验证 API Key"})
 			return
 		}
-		if !valid {
+		if identity == nil {
 			a.loginDenied(w)
 			return
 		}
-		next(w, r, &mediaSession{Owner: ownerID(a.config.OwnerSecret, key)})
+		next(w, r, identity)
 	}
 }

@@ -7,8 +7,10 @@ services:
       PUBLIC_ORIGIN: https://tc.example.com
       TRUST_CLOUDFLARE: "false"
       NEW_API_SITE_LABEL: Example API
-      MAX_FILES_PER_KEY: "30"
-      MAX_MB_PER_KEY: "150"
+      MAX_FILES_PER_ACCOUNT: "30"
+      MAX_SITE_MB: "5000"
+      LOOKUP_DSN_FILE: /run/secrets/lookup_dsn
+      MAX_MB_PER_ACCOUNT: "150"
       OWNER_SECRET_FILE: /run/secrets/owner_secret
       RETENTION_HOURS: "24"
       SESSION_HOURS: "4"
@@ -19,9 +21,12 @@ services:
       R2_ACCESS_KEY_ID_FILE: /run/secrets/r2_access_key_id
       R2_SECRET_ACCESS_KEY_FILE: /run/secrets/r2_secret_access_key
     secrets:
+      - lookup_dsn
       - owner_secret
       - r2_access_key_id
       - r2_secret_access_key
+    volumes:
+      - ./bindings:/var/lib/tc
     read_only: true
     tmpfs:
       - /tmp:size=220m,mode=1777
@@ -37,6 +42,8 @@ services:
       start_period: 10s
 
 secrets:
+  lookup_dsn:
+    file: ./secrets/lookup-dsn
   owner_secret:
     file: ./secrets/owner-secret
   r2_access_key_id:

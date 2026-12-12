@@ -43,6 +43,8 @@ type appConfig struct {
 	MaxUploadBytes    int64
 	MaxFiles          int
 	MaxBytes          int64
+	SiteBytes         int64
+	BindingDir        string
 	OwnerSecret       string
 	UploadLimit       int
 	UploadWindow      time.Duration
@@ -62,7 +64,6 @@ type objectStore interface {
 	Put(ctx context.Context, key, contentType string, size int64, body io.Reader, expiresAt time.Time) error
 	Delete(ctx context.Context, key string) error
 	List(ctx context.Context, owner string) ([]uploadRecord, error)
-	DeleteExpired(ctx context.Context, now time.Time) (int, error)
 	PublicURL(key string) string
 }
 
@@ -70,6 +71,8 @@ type App struct {
 	config   appConfig
 	sessions *sessionManager
 	verifier tokenVerifier
+	lookup   func(context.Context, [32]byte) (int64, error)
+	quota    quotaIndex
 	objects  objectStore
 	limiter  *rateLimiter
 	locks    [256]sync.Mutex
@@ -97,6 +100,12 @@ func main() {
 		slog.Error("Storage initialization failed")
 		os.Exit(1)
 	}
+	db, err := openLookup()
+	if err != nil {
+		slog.Error("account lookup unavailable")
+		os.Exit(1)
+	}
+	defer db.Close()
 	staticFS, err := fs.Sub(webFiles, "web")
 	if err != nil {
 		slog.Error("static file initialization failed")
@@ -105,8 +114,15 @@ func main() {
 	app := &App{
 		batches: make(chan struct{}, 2), config: config, sessions: newSessionManager(config.SessionLifetime),
 		verifier: newNewAPIClient(config.SiteURL),
+		lookup:   db.lookup,
 		objects:  store, limiter: newRateLimiter(), static: http.FileServer(http.FS(staticFS)),
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	if err := app.rebuild(ctx); err != nil {
+		slog.Error("quota inventory unavailable")
+		os.Exit(1)
+	}
+	cancel()
 	cleanupContext, cancelCleanup := context.WithCancel(context.Background())
 	defer cancelCleanup()
 	go app.cleanupLoop(cleanupContext)
@@ -127,11 +143,15 @@ func loadConfig() (appConfig, error) {
 	if err != nil {
 		return appConfig{}, fmt.Errorf("PUBLIC_ORIGIN: %w", err)
 	}
-	maxFiles, err := envInt("MAX_FILES_PER_KEY", 30, 1, 10000)
+	maxFiles, err := envInt("MAX_FILES_PER_ACCOUNT", 30, 1, 10000)
 	if err != nil {
 		return appConfig{}, err
 	}
-	maxMB, err := envInt("MAX_MB_PER_KEY", 150, 1, 100000)
+	maxMB, err := envInt("MAX_MB_PER_ACCOUNT", 150, 1, 100000)
+	if err != nil {
+		return appConfig{}, err
+	}
+	siteMB, err := envInt("MAX_SITE_MB", 5000, 1, 10000000)
 	if err != nil {
 		return appConfig{}, err
 	}
@@ -174,6 +194,7 @@ func loadConfig() (appConfig, error) {
 		SiteLabel: envOr("NEW_API_SITE_LABEL", "ZPika VIP"), Retention: time.Duration(retentionHours) * time.Hour,
 		SessionLifetime: time.Duration(sessionHours) * time.Hour, MaxUploadBytes: int64(maxUploadMiB) << 20,
 		UploadLimit: 60, UploadWindow: time.Hour, CleanupInterval: 15 * time.Minute,
+		SiteBytes: int64(siteMB) * 1000000, BindingDir: "/var/lib/tc",
 		R2Endpoint: endpoint, R2Bucket: strings.TrimSpace(os.Getenv("R2_BUCKET")), R2PublicURL: publicURL,
 		R2AccessKeyID: accessKey, R2SecretAccessKey: secretKey,
 	}
@@ -359,19 +380,18 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	valid, err := a.verifier.Verify(ctx, request.Site, request.APIKey)
-	owner := ownerID(a.config.OwnerSecret, request.APIKey)
+	identity, err := a.authenticate(ctx, request.APIKey)
 	request.APIKey = ""
 	if err != nil {
 		slog.Warn("new-api verification unavailable")
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "暂时无法验证 API Key，请稍后重试"})
 		return
 	}
-	if !valid {
+	if identity == nil {
 		a.loginDenied(w)
 		return
 	}
-	session, err := a.sessions.Create(owner, time.Now())
+	session, err := a.sessions.Create(identity.Owner, identity.Account, time.Now())
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "登录失败，请重试"})
 		return
@@ -440,7 +460,7 @@ func (a *App) cleanupLoop(ctx context.Context) {
 	run := func() {
 		cleanupContext, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		defer cancel()
-		count, err := a.objects.DeleteExpired(cleanupContext, time.Now().UTC())
+		count, err := a.deleteExpired(cleanupContext, time.Now().UTC())
 		if err != nil {
 			slog.Error("expired object cleanup failed")
 			return
