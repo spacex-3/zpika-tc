@@ -69,10 +69,11 @@ main { width: min(1180px, calc(100% - 40px)); margin: auto; padding: 26px 0 58px
 .queue-item { margin-top: 14px; padding: 14px; border: 1px solid var(--line); border-radius: 8px; }
 .queue-top { display: flex; justify-content: space-between; gap: 12px; font-size: 12px; }
 .queue-top strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.queue-top span { color: var(--muted); }
-.progress { height: 5px; margin-top: 10px; overflow: hidden; border-radius: 5px; background: var(--soft); }
-.progress > span { display: block; height: 100%; width: 0; border-radius: inherit; background: var(--primary); transition: width .15s; }
-.queue-item.error .progress > span { background: var(--danger); }
+.queue-top span { color: var(--muted); flex: none; max-width: 72%; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.queue-item progress { display: block; height: 7px; margin-top: 9px; }
+.queue-item progress[hidden] { display: none; }
+.queue-item.error .queue-top { flex-wrap: wrap; }
+.queue-item.error span { max-width: 100%; color: var(--danger); }
 
 .history-section { margin-top: 38px; }
 .section-heading { display: flex; justify-content: space-between; align-items: end; margin-bottom: 14px; }

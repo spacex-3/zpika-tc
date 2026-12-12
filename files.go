@@ -159,23 +159,37 @@ func (a *App) uploadFile(w http.ResponseWriter, r *http.Request, s *mediaSession
 	defer a.lockOwner(s.Owner)()
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
-	created, removed, err := a.storeFiles(ctx, s.Owner, files)
+	result, err := a.storeFiles(ctx, s.Owner, files)
 	if err != nil {
 		storageError(w)
 		return
 	}
 	if multi {
-		writeJSON(w, 201, map[string]any{"items": created, "removed": removed})
+		writeJSON(w, 201, map[string]any{"items": result.created, "removed": result.removed})
 		return
 	}
-	writeJSON(w, 201, created[0])
+	if r.URL.Path == "/api/files" {
+		// Reuse the inventory under the owner lock, avoiding another R2 list request.
+		slices.Reverse(result.retained)
+		writeJSON(w, 201, struct {
+			uploadRecord
+			Items []uploadRecord `json:"items"`
+		}{result.created[0], append(result.created, result.retained...)})
+		return
+	}
+	writeJSON(w, 201, result.created[0])
+}
+
+type uploadResult struct {
+	created, retained []uploadRecord
+	removed           int
 }
 
 // Commit the new objects before evicting older ones. The caller holds the owner lock.
-func (a *App) storeFiles(ctx context.Context, owner string, files []incomingFile) ([]uploadRecord, int, error) {
+func (a *App) storeFiles(ctx context.Context, owner string, files []incomingFile) (uploadResult, error) {
 	old, total, err := a.inventory(ctx, owner)
 	if err != nil {
-		return nil, 0, err
+		return uploadResult{}, err
 	}
 	created := make([]uploadRecord, 0, len(files))
 	committed := false
@@ -195,14 +209,14 @@ func (a *App) storeFiles(ctx context.Context, owner string, files []incomingFile
 	for _, file := range files {
 		id, err := randomID(18)
 		if err != nil {
-			return nil, 0, err
+			return uploadResult{}, err
 		}
 		now := time.Now().UTC()
 		previous = max(previous+1, now.UnixNano())
 		expiry := now.Add(a.config.Retention).Truncate(time.Second)
 		key := fmt.Sprintf("%s%s/%019d-%d-%s%s", rootPrefix, owner, previous, expiry.Unix(), id, file.ext)
 		if err := a.objects.Put(ctx, key, file.kind, file.size, file.body, expiry); err != nil {
-			return nil, 0, err
+			return uploadResult{}, err
 		}
 		total += file.size
 		created = append(created, uploadRecord{Key: key, ContentType: file.kind, Size: file.size, URL: a.objects.PublicURL(key), ExpiresAt: expiry})
@@ -212,12 +226,14 @@ func (a *App) storeFiles(ctx context.Context, owner string, files []incomingFile
 	defer cancel()
 	for len(old)+len(created) > a.config.MaxFiles || total > a.config.MaxBytes {
 		if err := a.objects.Delete(cleanup, old[0].Key); err != nil {
-			return nil, removed, err
+			return uploadResult{}, err
 		}
 		total -= old[0].Size
 		old = old[1:]
 		removed++
 	}
 	committed = true
-	return created, removed, nil
+	now := time.Now()
+	old = slices.DeleteFunc(old, func(i uploadRecord) bool { return !now.Before(i.ExpiresAt) })
+	return uploadResult{created, old, removed}, nil
 }

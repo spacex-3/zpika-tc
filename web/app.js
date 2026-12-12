@@ -61,7 +61,7 @@ function updateUsage() {
   $('size-meter').value = size;
 }
 
-const state = { config: null, session: null, files: [] };
+const state = { config: null, session: null, files: [], revision: 0, batch: null };
 
 const elements = {
   loginView: document.querySelector('#login-view'),
@@ -88,6 +88,7 @@ function showToast(message) {
 }
 
 async function api(path, options = {}) {
+  const active = state.session;
   const headers = new Headers(options.headers || {});
   if (state.session?.csrf_token && options.method && options.method !== 'GET') {
     headers.set('X-CSRF-Token', state.session.csrf_token);
@@ -95,7 +96,7 @@ async function api(path, options = {}) {
   const response = await fetch(path, { credentials: 'same-origin', ...options, headers });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
-    if (response.status === 401 && state.session) showLogin();
+    if (response.status === 401 && active && active === state.session) showLogin();
     const error = new Error(payload.error || '请求失败，请稍后重试');
     error.status = response.status;
     throw error;
@@ -105,6 +106,8 @@ async function api(path, options = {}) {
 
 function showLogin() {
   state.session = null;
+  state.batch?.request?.abort();
+  state.batch = null;
   state.files = [];
   elements.queue.replaceChildren();
   elements.fileList.replaceChildren();
@@ -149,7 +152,6 @@ function typeLabel(contentType) {
 
 function renderFiles() {
   updateUsage();
-  elements.fileList.replaceChildren();
   if (state.files.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty-state';
@@ -159,12 +161,19 @@ function renderFiles() {
     const message = document.createElement('p');
     message.textContent = '还没有上传文件';
     empty.append(symbol, message);
-    elements.fileList.append(empty);
+    elements.fileList.replaceChildren(empty);
     return;
   }
-  const sorted = [...state.files].sort((a, b) => new Date(b.expires_at) - new Date(a.expires_at));
-  for (const item of sorted) {
+  // Keep unchanged previews mounted so updating the list doesn't restart playback.
+  const keys = new Set(state.files.map(item => item.key));
+  for (const node of [...elements.fileList.children]) {
+    if (!keys.has(node.dataset.key)) node.remove();
+  }
+  for (const [index, item] of state.files.entries()) {
+    const next = elements.fileList.children[index];
+    if (next?.dataset.key === item.key) continue;
     const row = document.createElement('article');
+    row.dataset.key = item.key;
     row.className = 'file-row';
 
     const badge = document.createElement('div');
@@ -223,14 +232,15 @@ function renderFiles() {
     remove.addEventListener('click', () => deleteFile(item, remove));
     actions.append(copy, remove);
     row.append(preview, badge, meta, actions);
-    elements.fileList.append(row);
+    elements.fileList.insertBefore(row, next || null);
   }
 }
 
 async function loadFiles() {
   const active = state.session;
+  const revision = ++state.revision;
   const payload = await api('/api/files');
-  if (active !== state.session) return;
+  if (active !== state.session || revision !== state.revision) return;
   state.files = payload.items || [];
   renderFiles();
 }
@@ -246,6 +256,7 @@ async function deleteFile(item, button) {
       body: JSON.stringify({ key: item.key }),
     });
     if(active !== state.session) return;
+    state.revision++;
     state.files = state.files.filter((candidate) => candidate.key !== item.key);
     renderFiles();
     showToast('文件已删除');
@@ -255,60 +266,59 @@ async function deleteFile(item, button) {
   }
 }
 
-function queueRow(file) {
+function queueRow(label) {
   const row = document.createElement('div');
   row.className = 'queue-item';
   const top = document.createElement('div');
   top.className = 'queue-top';
   const name = document.createElement('strong');
-  name.textContent = file.name;
+  name.textContent = label;
   const status = document.createElement('span');
   status.textContent = '等待上传';
   top.append(name, status);
-  const progress = document.createElement('div');
-  progress.className = 'progress';
-  const bar = document.createElement('span');
-  progress.append(bar);
-  row.append(top, progress);
+  const bar = document.createElement('progress');
+  bar.setAttribute('aria-label', label);
+  bar.max = 100;
+  row.append(top, bar);
   elements.queue.append(row);
   return { row, status, bar };
 }
 
-function uploadOne(file, view) {
-  return new Promise((resolve) => {
-    const active = state.session;
-    const request = new XMLHttpRequest();
+function uploadOne(file, view, batch, report) {
+  return new Promise((resolve, reject) => {
+    const request = batch.request = new XMLHttpRequest();
     request.open('POST', '/api/files');
     request.withCredentials = true;
     request.setRequestHeader('X-CSRF-Token', state.session.csrf_token);
     request.setRequestHeader('X-File-Extension', extensionOf(file.name));
     request.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
-    request.upload.addEventListener('progress', (event) => {
-      if (!event.lengthComputable) return;
-      const percent = Math.round((event.loaded / event.total) * 100);
-      view.bar.style.width = `${percent}%`;
-      view.status.textContent = `${percent}%`;
+    request.timeout = 10 * 60 * 1000;
+    view.status.textContent = '上传中 0%';
+    function transfer(fraction) {
+      const percent = Math.min(99, Math.floor(fraction * 100));
+      view.bar.value = percent;
+      view.status.textContent = fraction >= 1 ? '正在保存…' : `上传中 ${percent}%`;
+      report(file.size * fraction);
+    }
+    request.upload.addEventListener('progress', event => {
+      if (event.lengthComputable && event.total) transfer(event.loaded / event.total);
     });
+    request.upload.addEventListener('load', () => transfer(1));
     request.addEventListener('load', () => {
-      if (state.session !== active) return resolve();
+      if (state.batch !== batch) return resolve();
       let payload = {};
       try { payload = JSON.parse(request.responseText); } catch {}
-      if (request.status >= 200 && request.status < 300) {
-        view.bar.style.width = '100%';
-        view.status.textContent = '已完成';
-        view.row.remove();
-      } else {
-        view.row.classList.add('error');
-        view.status.textContent = payload.error || '上传失败';
-        if (request.status === 401) { showLogin(); showToast('登录已失效'); }
+      if (request.status === 401) {
+        showLogin();
+        showToast('登录已失效');
+        return resolve();
       }
-      resolve();
+      if (request.status === 201 && payload?.key && payload.url) return resolve(payload);
+      reject(new Error(payload?.error || '上传失败'));
     });
-    request.addEventListener('error', () => {
-      view.row.classList.add('error');
-      view.status.textContent = '网络错误';
-      resolve();
-    });
+    request.onerror = () => reject(new Error('网络错误，请刷新列表确认'));
+    request.ontimeout = () => reject(new Error('上传超时，请刷新列表确认'));
+    request.onabort = () => reject(new Error('上传已取消'));
     request.send(file);
   });
 }
@@ -319,21 +329,57 @@ async function uploadFiles(fileList) {
   const active = state.session;
   elements.fileInput.value = '';
   if (files.length > active.limits.batch) return showToast('每批最多上传 10 个文件，请重新选择');
-  if (state.busy) return showToast('请等待本批上传完成');
-  state.busy = true;
+  if (state.batch) return showToast('请等待本批上传完成');
+  const batch = state.batch = {};
   elements.queue.replaceChildren();
-  for (const file of files) {
-    if (active !== state.session) break;
-    const view = queueRow(file);
-    if (file.size <= 0 || file.size > Math.min(active.max_upload_bytes,active.limits.max_bytes) || !/^\.[a-z0-9]{2,5}$/.test(extensionOf(file.name))) {
-      view.row.classList.add('error');
-      view.status.textContent = '文件大小或格式无效';
-      continue;
-    }
-    await uploadOne(file, view);
-    if (active === state.session) await loadFiles().catch(e => showToast(e.message));
+  const summary = files.length > 1 ? queueRow('整体进度') : null;
+  const limit = Math.min(active.max_upload_bytes, active.limits.max_bytes);
+  const valid = file => file.size > 0 && file.size <= limit && /^\.[a-z0-9]{2,5}$/.test(extensionOf(file.name));
+  const total = files.filter(valid).reduce((sum, file) => sum + file.size, 0);
+  let saved = 0, failed = 0, processed = 0;
+  let refresh = false;
+  function report(bytes) {
+    if (!summary) return;
+    const percent = Math.min(99, Math.floor(100 * (processed + bytes) / (total || 1)));
+    summary.bar.value = percent;
+    summary.status.textContent = `已保存 ${saved}/${files.length}${failed ? ' · 失败 ' + failed : ''} · ${percent}%`;
   }
-  state.busy = false;
+  try {
+    for (const file of files) {
+      report(0);
+      const view = queueRow(file.name);
+      try {
+        if (!valid(file)) {
+          throw new Error('文件大小或格式无效');
+        }
+        const result = await uploadOne(file, view, batch, report);
+        if (active !== state.session) return;
+        state.revision++;
+        state.files = result.items || [result, ...state.files];
+        refresh = !result.items;
+        renderFiles();
+        saved++;
+        view.row.remove();
+      } catch (error) {
+        if (active !== state.session) return;
+        failed++;
+        if (batch.request) refresh = true;
+        view.row.classList.add('error');
+        view.status.textContent = error.message;
+        view.bar.hidden = true;
+      }
+      batch.request = null;
+      if (valid(file)) processed += file.size;
+    }
+    if (summary) {
+      summary.bar.value = 100;
+      summary.bar.hidden = failed > 0;
+      summary.status.textContent = `已保存 ${saved}/${files.length} · ${failed ? '失败 ' + failed : '100%'}`;
+    }
+    if (refresh) await loadFiles().catch(e => showToast(e.message));
+  } finally {
+    if (state.batch === batch) state.batch = null;
+  }
 }
 
 elements.loginForm.addEventListener('submit', async (event) => {

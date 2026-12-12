@@ -171,6 +171,36 @@ func TestAuthenticatedUploadValidatesContentAndStoresExactBytes(t *testing.T) {
 	}
 }
 
+func TestBrowserUploadReturnsCurrentInventory(t *testing.T) {
+	store := newFakeObjectStore()
+	app := testApp(&fakeVerifier{valid: true}, store)
+	app.config.MaxFiles = 2
+	session, err := app.sessions.Create(ownerID("", "sample"), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var previous string
+	for i := 0; i < 3; i++ {
+		req := httptest.NewRequest("POST", "https://tc.example/api/files", strings.NewReader("GIF89a"))
+		req.Header.Set("Origin", "https://tc.example")
+		req.Header.Set("X-CSRF-Token", session.CSRF)
+		req.Header.Set("X-File-Extension", ".gif")
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session.ID})
+		res := httptest.NewRecorder()
+		app.routes().ServeHTTP(res, req)
+		var result struct {
+			uploadRecord
+			Items []uploadRecord `json:"items"`
+		}
+		if res.Code != 201 || json.Unmarshal(res.Body.Bytes(), &result) != nil ||
+			len(result.Items) != min(i+1, 2) || result.Items[0] != result.uploadRecord ||
+			(i > 0 && result.Items[1].Key != previous) {
+			t.Fatalf("unexpected inventory at upload %d: %s", i, res.Body)
+		}
+		previous = result.Key
+	}
+}
+
 func TestValidateMediaRejectsExecutableContentWithImageExtension(t *testing.T) {
 	_, err := validateMedia(".png", "image/png", []byte("<script>alert(1)</script>"))
 	if err == nil {
