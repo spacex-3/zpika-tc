@@ -437,6 +437,17 @@ func TestAccountQuotaAndIsolation(t *testing.T) {
 	}
 }
 
+func TestIndexUsesVersionedAssets(t *testing.T) {
+	app := testApp(&fakeVerifier{}, newFakeObjectStore())
+	res := httptest.NewRecorder()
+	app.routes().ServeHTTP(res, httptest.NewRequest("GET", "https://tc.example/", nil))
+	if res.Code != 200 || res.Header().Get("Cache-Control") != "no-store" ||
+		!strings.Contains(res.Body.String(), "/assets/app.js?v=") ||
+		!strings.Contains(res.Body.String(), "/assets/styles.css?v=") {
+		t.Fatal("index must point to versioned assets")
+	}
+}
+
 func TestLookupPostgres(t *testing.T) {
 	if os.Getenv("TC_TEST_LOCAL_PG") != "1" {
 		t.Skip("isolated PostgreSQL fixture only")

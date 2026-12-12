@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
 	"encoding/base64"
@@ -326,19 +327,37 @@ func (a *App) securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
+var indexPage = sync.OnceValues(func() (string, error) {
+	data, err := webFiles.ReadFile("web/index.html")
+	if err != nil {
+		return "", err
+	}
+	page := string(data)
+	for _, name := range []string{"app.js", "styles.css"} {
+		asset, err := webFiles.ReadFile("web/" + name)
+		if err != nil {
+			return "", err
+		}
+		hash := sha256.Sum256(asset)
+		path := "/assets/" + name
+		page = strings.ReplaceAll(page, path, fmt.Sprintf("%s?v=%x", path, hash[:8]))
+	}
+	return page, nil
+})
+
 func (a *App) serveIndex(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
 		return
 	}
-	data, err := webFiles.ReadFile("web/index.html")
+	data, err := indexPage()
 	if err != nil {
 		http.Error(w, "page unavailable", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write(data)
+	_, _ = io.WriteString(w, data)
 }
 
 func (a *App) clientIP(r *http.Request) string {
