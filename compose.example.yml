@@ -9,6 +9,7 @@ services:
       NEW_API_SITE_LABEL: Example API
       MAX_FILES_PER_ACCOUNT: "30"
       MAX_SITE_MB: "5000"
+      # MAX_R2_ACCOUNT_MB: "9000"
       LOOKUP_DSN_FILE: /run/secrets/lookup_dsn
       # ADMIN_SECRET_FILE: /run/secrets/admin_secret
       MAX_MB_PER_ACCOUNT: "150"

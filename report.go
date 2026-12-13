@@ -21,6 +21,14 @@ type cloudStats struct {
 	Peaks                 []int64
 	Dates                 []string
 	ClassA, ClassB, Other int64
+	Details               []bucketStats
+}
+
+type bucketStats struct {
+	Label          string
+	Sample         time.Time
+	Bytes, Objects int64
+	Peaks          []*int64
 }
 
 type event struct {

@@ -39,11 +39,18 @@
 <p id="note"></p>
 <div class="heading"><h2>存储与免费额度</h2><a href="https://developers.cloudflare.com/r2/pricing/" target="_blank" rel="noreferrer">R2 计费规则 ↗</a></div>
 <div id="storage" class="metrics"></div>
+<div id="guard" role="status" hidden></div>
 <p id="stamp"></p>
 <section id="cloud" hidden>
-<div class="heading"><h3>账户每日存储峰值估算</h3><span id="average"></span></div>
+<div class="heading"><h3>存储桶明细</h3><span>各桶按最新采样汇总</span></div>
+<div class="table">
+<table id="buckets"><thead><tr><th>业务</th><th>对象数</th><th>当前占用</th><th>账户占比</th><th>30 天最高</th><th>采样时间 · 北京</th></tr></thead>
+<tbody id="bucket-rows"></tbody></table>
+</div>
+<div class="heading"><h3>每日存储峰值</h3><select id="scope" aria-label="趋势范围"></select><span id="average"></span></div>
 <div id="chart"></div>
 <div class="chart-labels"><span id="start"></span><span id="end"></span></div>
+<div class="heading"><h3>账户免费额度</h3><span>近 30 个完整 UTC 日</span></div>
 <div id="budget" class="metrics"></div>
 <p id="method"></p>
 </section>

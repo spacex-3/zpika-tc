@@ -148,12 +148,24 @@ func (a *App) adminRoutes(m *http.ServeMux) {
 			writeJSON(w, 503, nil)
 			return
 		}
-		var cloud cloudStats
-		if b, err := os.ReadFile(filepath.Join(a.config.BindingDir, "r2.json")); err == nil && json.Unmarshal(b, &cloud) == nil && !cloud.Updated.IsZero() {
+		cloud := a.cloudSnapshot()
+		if cloud != nil {
 			report["cloud"] = cloud
 		}
+		a.quota.Lock()
+		report["guard"] = a.guardLocked(cloud, time.Now())
+		a.quota.Unlock()
 		writeJSON(w, 200, report)
 	})
+}
+
+func (a *App) cloudSnapshot() *cloudStats {
+	var cloud cloudStats
+	b, err := os.ReadFile(filepath.Join(a.config.BindingDir, "r2.json"))
+	if err != nil || json.Unmarshal(b, &cloud) != nil || cloud.Updated.IsZero() || len(cloud.Peaks) != 30 || len(cloud.Dates) != 30 {
+		return nil
+	}
+	return &cloud
 }
 
 func setAdminCookie(w http.ResponseWriter, v string, age int) {

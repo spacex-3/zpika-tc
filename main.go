@@ -45,6 +45,7 @@ type appConfig struct {
 	MaxFiles          int
 	MaxBytes          int64
 	SiteBytes         int64
+	AccountBytes      int64
 	BindingDir        string
 	OwnerSecret       string
 	UploadLimit       int
@@ -165,6 +166,10 @@ func loadConfig() (appConfig, error) {
 	if err != nil {
 		return appConfig{}, err
 	}
+	accountMB, err := envInt("MAX_R2_ACCOUNT_MB", 0, 0, 10000000)
+	if err != nil {
+		return appConfig{}, err
+	}
 	secret, err := readRequiredSecret("OWNER_SECRET_FILE")
 	if err != nil || len(secret) < 32 {
 		return appConfig{}, errors.New("OWNER_SECRET_FILE must contain at least 32 random characters")
@@ -204,7 +209,7 @@ func loadConfig() (appConfig, error) {
 		SiteLabel: envOr("NEW_API_SITE_LABEL", "ZPika VIP"), Retention: time.Duration(retentionHours) * time.Hour,
 		SessionLifetime: time.Duration(sessionHours) * time.Hour, MaxUploadBytes: int64(maxUploadMiB) << 20,
 		UploadLimit: 60, UploadWindow: time.Hour, CleanupInterval: 15 * time.Minute,
-		SiteBytes: int64(siteMB) * 1000000, BindingDir: "/var/lib/tc",
+		SiteBytes: int64(siteMB) * 1000000, AccountBytes: int64(accountMB) * 1000000, BindingDir: "/var/lib/tc",
 		R2Endpoint: endpoint, R2Bucket: strings.TrimSpace(os.Getenv("R2_BUCKET")), R2PublicURL: publicURL,
 		R2AccessKeyID: accessKey, R2SecretAccessKey: secretKey,
 	}

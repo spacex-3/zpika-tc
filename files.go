@@ -140,6 +140,10 @@ func (a *App) uploadFile(w http.ResponseWriter, r *http.Request, s *mediaSession
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
 	result, err := a.storeFiles(ctx, s, files)
+	if errors.Is(err, errAccountPaused) {
+		writeJSON(w, 507, map[string]string{"error": "图床存储保护中，暂时无法上传这批文件，请稍后再试"})
+		return
+	}
 	if errors.Is(err, errSiteFull) {
 		writeJSON(w, 507, map[string]string{"error": "图床空间已满，请稍后再试"})
 		return
@@ -178,8 +182,8 @@ func (a *App) storeFiles(ctx context.Context, s *mediaSession, files []incomingF
 	for _, file := range files {
 		size += file.size
 	}
-	if !a.quota.reserve(size, a.config.SiteBytes) {
-		return uploadResult{}, errSiteFull
+	if err := a.reserve(size); err != nil {
+		return uploadResult{}, err
 	}
 	created := make([]uploadRecord, 0, len(files))
 	defer func() { a.quota.commit(size, created) }()

@@ -40,7 +40,46 @@ function drawRows() {
     $('rows').append(tr);
   }
 }
-function drawCloud(c) {
+function drawBuckets(c) {
+  const scope=$('scope');
+  const selected=scope.value;
+  const details=c.Details||[];
+  scope.replaceChildren(new Option('账户合计',''));
+  $('bucket-rows').replaceChildren();
+  for (const b of details) {
+    scope.add(new Option(b.Label,b.Label));
+    const tr=document.createElement('tr');
+    const button=node('button',b.Label);
+    button.title='查看每日峰值';
+    button.onclick=()=>{scope.value=b.Label;scope.onchange();};
+    tr.insertCell().append(button);
+    const share=c.AllBytes?b.Bytes/c.AllBytes:0;
+    const percent=node('td',fmt.format(share*100)+'%');
+    const bar=document.createElement('progress');
+    bar.value=share;
+    bar.setAttribute('aria-label',b.Label+' 占比');
+    percent.prepend(bar);
+    const values=b.Peaks.filter(n=>n!==null);
+    tr.append(node('td',fmt.format(b.Objects)),node('td',size(b.Bytes)),percent,
+      node('td',values.length?size(Math.max(...values)):'暂无'),node('td',stamp(b.Sample)));
+    $('bucket-rows').append(tr);
+  }
+  if (details.some(b=>b.Label===selected)) scope.value=selected;
+  scope.onchange=()=>{
+    const bucket=details.find(b=>b.Label===scope.value);
+    for(const tr of $('bucket-rows').rows) tr.classList.toggle('selected',tr.cells[0].textContent===scope.value);
+    drawTrend(c.Dates,bucket?bucket.Peaks:c.Peaks);
+  };
+  scope.onchange();
+}
+function drawCloud(c,guard) {
+  $('guard').hidden=!guard?.Limit;
+  if (guard?.Limit) {
+    const paused=guard.State!=='open';
+    $('guard').classList.toggle('caution',paused);
+    const status=guard.State==='unknown'?'采样缺失或过期，已暂停上传':paused?'已暂停新上传':'允许上传';
+    $('guard').textContent=status+' · 账户保护线 '+size(guard.Limit)+' · Bark 预警 70% / 85% / 95%';
+  }
   $('cloud').hidden = !c;
   $('budget').replaceChildren();
   $('chart').replaceChildren();
@@ -50,14 +89,25 @@ function drawCloud(c) {
   }
   metric('storage','共享桶 · '+fmt.format(c.Objects)+' 个对象',size(c.BucketBytes));
   metric('storage','账户合计 · '+c.Buckets+' 个桶',size(c.AllBytes));
-  $('stamp').textContent = '桶采样 '+stamp(c.Sample)+' · 同步 '+stamp(c.Updated)+(Date.now()-Date.parse(c.Updated)>7200000?' · 数据待更新':'');
+  $('stamp').textContent = '共享桶采样 '+stamp(c.Sample)+' · 同步 '+stamp(c.Updated)+(Date.now()-Date.parse(c.Updated)>7200000?' · 数据待更新':'');
   const average = c.Peaks.reduce((s,x)=>s+x,0)/c.Peaks.length;
-  $('average').textContent = '日均峰值 '+size(average);
-  const max = Math.max(...c.Peaks,1);
+  drawBuckets(c);
+  metric('budget','标准存储 · 免费 10 GB-month',size(average),average,1e10);
+  metric('budget','A 类操作 · 免费 100 万次',fmt.format(c.ClassA)+' 次',c.ClassA,1e6);
+  metric('budget','B 类操作 · 免费 1000 万次',fmt.format(c.ClassB)+' 次',c.ClassB,1e7);
+  $('method').textContent = '各桶日峰值相加后取平均。请求按操作类型估算，未分类 '+fmt.format(c.Other)+' 次。免费额度按月共享，实际费用以 Cloudflare 账单为准。';
+}
+function drawTrend(dates,peaks) {
+  $('chart').replaceChildren();
+  const values=peaks.filter(n=>n!==null);
+  const summary=values.length?'日均峰值 '+size(values.reduce((s,x)=>s+x,0)/values.length)+' · '+values.length+' 天有采样':'暂无采样';
+  $('average').textContent=summary;
+  const max = Math.max(...values,1);
   const ns = 'http://www.w3.org/2000/svg';
-  c.Peaks.forEach((n,i) => {
+  peaks.forEach((n,i) => {
     const svg = document.createElementNS(ns,'svg');
-    const label = c.Dates[i]+' · '+size(n);
+    if(n===null)svg.classList.add('missing');
+    const label = dates[i]+' · '+(n===null?'无采样':size(n));
     const title = document.createElementNS(ns,'title');
     title.textContent = label;
     const rect = document.createElementNS(ns,'rect');
@@ -68,16 +118,12 @@ function drawCloud(c) {
     svg.setAttribute('tabindex','0');
     svg.setAttribute('aria-label',label);
     for (const ev of ['mouseenter','focus','click']) svg.addEventListener(ev,()=>{$('average').textContent=label;});
-    for (const ev of ['mouseleave','blur']) svg.addEventListener(ev,()=>{$('average').textContent='日均峰值 '+size(average);});
+    for (const ev of ['mouseleave','blur']) svg.addEventListener(ev,()=>{$('average').textContent=summary;});
     svg.append(title,rect);
     $('chart').append(svg);
   });
-  $('start').textContent=c.Dates[0];
-  $('end').textContent=c.Dates.at(-1);
-  metric('budget','标准存储 · 免费 10 GB-month',size(average),average,1e10);
-  metric('budget','A 类操作 · 免费 100 万次',fmt.format(c.ClassA)+' 次',c.ClassA,1e6);
-  metric('budget','B 类操作 · 免费 1000 万次',fmt.format(c.ClassB)+' 次',c.ClassB,1e7);
-  $('method').textContent = '账户近 30 个完整 UTC 日，各桶日峰值相加后取平均。请求按操作类型估算，未分类 '+fmt.format(c.Other)+' 次。免费额度按月共享，实际费用以 Cloudflare 账单为准。';
+  $('start').textContent=dates[0];
+  $('end').textContent=dates.at(-1);
 }
 function draw(data) {
   rows = Object.values(data.rows);
@@ -90,7 +136,7 @@ function draw(data) {
   $('note').textContent = '当前占用不受日期限制。完整记录始于 '+stamp(data.since)+'，更早仅含上线时留存的文件。'+(data.incomplete?'部分记录写入失败。':'');
   $('storage').replaceChildren();
   metric('storage','图床实时占用 · 上限 '+size(data.capacity),size(data.used),data.used,data.capacity);
-  drawCloud(data.cloud);
+  drawCloud(data.cloud,data.guard);
   $('updated').textContent=stamp(data.now)+' 北京时间';
 }
 function dates() {
@@ -105,7 +151,7 @@ function loggedIn(active) {
   $('dashboard').hidden=$('logout').hidden=!active;
   if(!active) {
     rows=[];
-    for(const id of ['rows','totals','storage','chart','budget']) $(id).replaceChildren();
+    for(const id of ['rows','totals','storage','chart','budget','scope','bucket-rows','guard']) $(id).replaceChildren();
     $('uid').value='';
   }
 }

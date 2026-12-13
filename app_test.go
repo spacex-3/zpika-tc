@@ -448,6 +448,53 @@ func TestIndexUsesVersionedAssets(t *testing.T) {
 	}
 }
 
+func TestAccountStorageGuard(t *testing.T) {
+	a := testApp(&fakeVerifier{valid: true}, newFakeObjectStore())
+	a.config.BindingDir = t.TempDir()
+	a.config.AccountBytes = 9000000000
+	now := time.Now().UTC()
+	clock := func(n int64, stamp time.Time) {
+		t.Helper()
+		s := cloudStats{Updated: stamp, Sample: stamp, AllBytes: n, Buckets: 1, Details: []bucketStats{{Bytes: n, Sample: stamp}}, Peaks: make([]int64, 30), Dates: make([]string, 30)}
+		data, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(a.config.BindingDir+"/r2.json", data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(size int64, want error) {
+		t.Helper()
+		if got := a.reserve(size); got != want {
+			t.Fatalf("reserve %d got %v want %v", size, got, want)
+		}
+	}
+	check(1, errAccountPaused)
+	clock(100, now.Add(-4*time.Hour))
+	check(1, errAccountPaused)
+	clock(a.config.AccountBytes, now)
+	check(1, errAccountPaused)
+	req := httptest.NewRequest("POST", "https://tc.example/v1/files", strings.NewReader("GIF89a"))
+	req.Header.Set("Authorization", "Bearer sample")
+	req.Header.Set("X-File-Extension", ".gif")
+	res := httptest.NewRecorder()
+	a.routes().ServeHTTP(res, req)
+	if res.Code != 507 || a.quota.used != 0 || a.quota.reserved != 0 {
+		t.Fatal("blocked request changed storage")
+	}
+	clock(a.config.AccountBytes-12, now.Add(-time.Minute))
+	check(6, nil)
+	check(7, errAccountPaused)
+	key := fmt.Sprintf("%s%s/%019d-%d-%s.gif", rootPrefix, ownerID("", "test"), now.UnixNano(), now.Add(time.Hour).Unix(), strings.Repeat("x", 24))
+	a.quota.commit(6, []uploadRecord{{Key: key, Size: 6}})
+	check(7, errAccountPaused)
+	check(6, nil)
+	a.quota.commit(6, nil)
+	clock(100, now.Add(time.Second))
+	check(100, nil)
+}
+
 func TestAdminHistoryAndSession(t *testing.T) {
 	a := testApp(&fakeVerifier{valid: true}, newFakeObjectStore())
 	a.config.BindingDir = t.TempDir()

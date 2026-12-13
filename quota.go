@@ -7,12 +7,14 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 var errSiteFull = errors.New("site capacity reached")
+var errAccountPaused = errors.New("storage account paused")
 
 // One writer replica. R2 holds the inventory, the private volume only retains
 // opaque owner -> account bindings. Old v2 URLs remain valid.
@@ -111,14 +113,68 @@ func visible(items []uploadRecord, owner string) []uploadRecord {
 	return out
 }
 
-func (q *quotaIndex) reserve(size, limit int64) bool {
+type uploadGuard struct {
+	Limit, Estimate int64
+	State           string
+}
+
+// The shared bucket sample already includes older TC files. Count in-flight
+// writes and newer objects, without assuming recent deletes have propagated.
+func (a *App) guardLocked(c *cloudStats, now time.Time) uploadGuard {
+	g := uploadGuard{Limit: a.config.AccountBytes, State: "off"}
+	if g.Limit == 0 {
+		return g
+	}
+	g.State = "unknown"
+	fresh := func(t time.Time) bool { return !t.After(now.Add(5*time.Minute)) && now.Sub(t) <= 3*time.Hour }
+	if c == nil || c.Buckets < 1 || len(c.Details) != c.Buckets || !fresh(c.Sample) || !fresh(c.Updated) {
+		return g
+	}
+	for _, b := range c.Details {
+		if !fresh(b.Sample) || b.Bytes < 0 || b.Bytes > c.AllBytes-g.Estimate {
+			return g
+		}
+		g.Estimate += b.Bytes
+	}
+	if g.Estimate != c.AllBytes {
+		return g
+	}
+	if g.Estimate >= g.Limit {
+		g.State = "paused"
+		return g
+	}
+	g.Estimate += a.quota.reserved
+	for key, item := range a.quota.items {
+		start := len(rootPrefix) + 65
+		stamp, err := strconv.ParseInt(key[start:start+19], 10, 64)
+		if err != nil || stamp >= c.Sample.UnixNano() {
+			g.Estimate += item.Size
+		}
+	}
+	g.State = "open"
+	if g.Estimate >= g.Limit {
+		g.State = "paused"
+	}
+	return g
+}
+
+func (a *App) reserve(size int64) error {
+	var cloud *cloudStats
+	if a.config.AccountBytes > 0 {
+		cloud = a.cloudSnapshot()
+	}
+	q := &a.quota
 	q.Lock()
 	defer q.Unlock()
-	if q.used+q.reserved+size > limit {
-		return false
+	g := a.guardLocked(cloud, time.Now())
+	if g.State != "off" && (g.State != "open" || size > g.Limit-g.Estimate) {
+		return errAccountPaused
+	}
+	if q.used+q.reserved+size > a.config.SiteBytes {
+		return errSiteFull
 	}
 	q.reserved += size
-	return true
+	return nil
 }
 
 func (q *quotaIndex) commit(size int64, items []uploadRecord) {
