@@ -510,6 +510,14 @@ func TestAdminHistoryAndSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.lookup = func(context.Context, [32]byte) (int64, error) { return 77, nil }
+	nameCalls := 0
+	a.usernames = func(_ context.Context, ids []int64) (map[int64]string, error) {
+		nameCalls++
+		if len(ids) != 1 || ids[0] != 77 {
+			t.Fatal("unexpected username lookup")
+		}
+		return map[int64]string{77: "sample-user"}, nil
+	}
 	call := func(method, path, body, key string, cookie *http.Cookie, code int) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, "https://tc.example"+path, strings.NewReader(body))
@@ -550,7 +558,13 @@ func TestAdminHistoryAndSession(t *testing.T) {
 		t.Fatal("unsafe cookie")
 	}
 	call("GET", query, "", "", &http.Cookie{Name: sessionCookieName, Value: cookie.Value}, 401)
+	if nameCalls != 0 || strings.Contains(call("GET", "/v1/files", "", "one", nil, 200).Body.String(), "sample-user") {
+		t.Fatal("username exposed outside admin report")
+	}
 	body := call("GET", query+"&uid=77&kind=image", "", "", cookie, 200).Body.String()
+	if nameCalls != 1 || !strings.Contains(body, `"Username":"sample-user"`) {
+		t.Fatal("missing username")
+	}
 	if !strings.Contains(body, `"Images":2`) || !strings.Contains(body, `"Current":12`) || strings.Contains(body, rootPrefix) || strings.Contains(body, ownerID("", "one")) {
 		t.Fatal("incorrect report")
 	}
@@ -559,11 +573,15 @@ func TestAdminHistoryAndSession(t *testing.T) {
 			t.Fatal("filter mismatch")
 		}
 	}
+	if nameCalls != 1 {
+		t.Fatal("queried users with no report rows")
+	}
+	a.usernames = func(context.Context, []int64) (map[int64]string, error) { return nil, context.DeadlineExceeded }
 	if _, err := a.deleteExpired(t.Context(), now.Add(48*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	body = call("GET", query, "", "", cookie, 200).Body.String()
-	if !strings.Contains(body, `"Images":2`) || !strings.Contains(body, `"Current":0`) {
+	if !strings.Contains(body, `"usernames_unavailable":true`) || strings.Contains(body, "sample-user") || !strings.Contains(body, `"Images":2`) || !strings.Contains(body, `"Current":0`) {
 		t.Fatal("history lost")
 	}
 	call("GET", "/admin/usage?from=bogus", "", "", cookie, 400)
@@ -588,5 +606,12 @@ func TestLookupPostgres(t *testing.T) {
 	}
 	if _, err = db.Exec("SELECT user_id FROM public.tokens LIMIT 0"); err == nil {
 		t.Fatal("direct table access allowed")
+	}
+	names, err := db.usernames(t.Context(), []int64{22, 21, 23, 999})
+	if err != nil || len(names) != 2 || names[21] != "demo" || names[22] != "示例用户" {
+		t.Fatalf("incorrect username mapping: %v", err)
+	}
+	if _, err = db.Exec("SELECT username FROM public.users LIMIT 0"); err == nil {
+		t.Fatal("direct user table access allowed")
 	}
 }

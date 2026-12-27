@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -78,12 +79,13 @@ func (c *adminConsole) record(items []uploadRecord) error {
 
 type usageRow struct {
 	ID                           string
+	Username                     string
 	Images, Videos, Audio, Files int
 	Bytes, Current               int64
 	Last                         int64
 }
 
-func (a *App) report(from, to time.Time, uid int64, kind string) (map[string]any, error) {
+func (a *App) report(ctx context.Context, from, to time.Time, uid int64, kind string) (map[string]any, error) {
 	c := a.admin
 	rows := map[string]*usageRow{}
 	q := &a.quota
@@ -154,5 +156,23 @@ func (a *App) report(from, to time.Time, uid int64, kind string) (map[string]any
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"rows": rows, "used": used, "reserved": reserved, "capacity": a.config.SiteBytes, "since": since, "incomplete": c.incomplete.Load(), "now": now}, nil
+	report := map[string]any{"rows": rows, "used": used, "reserved": reserved, "capacity": a.config.SiteBytes, "since": since, "incomplete": c.incomplete.Load(), "now": now}
+	// Resolve only visible accounts, after releasing the statistics read transaction.
+	ids := make([]int64, 0, len(rows))
+	for key := range rows {
+		if id, err := strconv.ParseInt(key, 10, 64); err == nil && id > 0 && strconv.FormatInt(id, 10) == key {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) > 0 {
+		names, err := a.usernames(ctx, ids)
+		if err != nil {
+			report["usernames_unavailable"] = true
+		} else {
+			for _, id := range ids {
+				rows[strconv.FormatInt(id, 10)].Username = names[id]
+			}
+		}
+	}
+	return report, nil
 }

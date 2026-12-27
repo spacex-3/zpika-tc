@@ -143,7 +143,7 @@ func (a *App) adminRoutes(m *http.ServeMux) {
 			writeJSON(w, 400, nil)
 			return
 		}
-		report, err := a.report(start, end, uid, kind)
+		report, err := a.report(r.Context(), start, end, uid, kind)
 		if err != nil {
 			writeJSON(w, 503, nil)
 			return

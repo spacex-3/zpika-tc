@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
 
 type lookupDB struct{ *sql.DB }
@@ -41,6 +41,26 @@ func (l *lookupDB) lookup(ctx context.Context, digest [32]byte) (int64, error) {
 	var id sql.NullInt64
 	err := l.QueryRowContext(ctx, "SELECT tc_private.account_for($1::bytea)", digest[:]).Scan(&id)
 	return id.Int64, err
+}
+
+func (l *lookupDB) usernames(ctx context.Context, ids []int64) (map[int64]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	rows, err := l.QueryContext(ctx, "SELECT id, username FROM tc_private.usernames_for($1::bigint[])", pq.Array(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	names := make(map[int64]string, len(ids))
+	for rows.Next() {
+		var id int64
+		var username string
+		if err := rows.Scan(&id, &username); err != nil {
+			return nil, err
+		}
+		names[id] = username
+	}
+	return names, rows.Err()
 }
 
 func (a *App) authenticate(ctx context.Context, key string) (*mediaSession, error) {

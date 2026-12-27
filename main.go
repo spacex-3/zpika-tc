@@ -70,17 +70,18 @@ type objectStore interface {
 }
 
 type App struct {
-	admin    *adminConsole
-	config   appConfig
-	sessions *sessionManager
-	verifier tokenVerifier
-	lookup   func(context.Context, [32]byte) (int64, error)
-	quota    quotaIndex
-	objects  objectStore
-	limiter  *rateLimiter
-	locks    [256]sync.Mutex
-	batches  chan struct{}
-	static   http.Handler
+	admin     *adminConsole
+	config    appConfig
+	sessions  *sessionManager
+	verifier  tokenVerifier
+	lookup    func(context.Context, [32]byte) (int64, error)
+	usernames func(context.Context, []int64) (map[int64]string, error)
+	quota     quotaIndex
+	objects   objectStore
+	limiter   *rateLimiter
+	locks     [256]sync.Mutex
+	batches   chan struct{}
+	static    http.Handler
 }
 
 type loginRequest struct {
@@ -116,9 +117,10 @@ func main() {
 	}
 	app := &App{
 		batches: make(chan struct{}, 2), config: config, sessions: newSessionManager(config.SessionLifetime),
-		verifier: newNewAPIClient(config.SiteURL),
-		lookup:   db.lookup,
-		objects:  store, limiter: newRateLimiter(), static: http.FileServer(http.FS(staticFS)),
+		verifier:  newNewAPIClient(config.SiteURL),
+		lookup:    db.lookup,
+		usernames: db.usernames,
+		objects:   store, limiter: newRateLimiter(), static: http.FileServer(http.FS(staticFS)),
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	if err := app.rebuild(ctx); err != nil {

@@ -36,7 +36,15 @@ function drawRows() {
   rows.sort((a,b) => direction*(a[sort]-b[sort]));
   for (const r of rows) {
     const tr = document.createElement('tr');
-    for (const v of [r.ID || '待识别',r.Images,r.Videos,r.Audio,size(r.Bytes),r.Files,size(r.Current),r.Last?stamp(r.Last):'—']) tr.append(node('td',v));
+    const username=node('td',r.Username || '—');
+    username.className='username';
+    username.dir='auto';
+    const customer=node('td',r.ID || '待识别');
+    const mobileName=node('bdi',username.textContent);
+    mobileName.className='mobile-name';
+    customer.append(mobileName);
+    tr.append(customer,username);
+    for (const v of [r.Images,r.Videos,r.Audio,size(r.Bytes),r.Files,size(r.Current),r.Last?stamp(r.Last):'—']) tr.append(node('td',v));
     $('rows').append(tr);
   }
 }
@@ -134,6 +142,7 @@ function draw(data) {
   metric('totals','当前占用 · '+sum('Files')+' 个文件',size(sum('Current')));
   drawRows();
   $('note').textContent = '当前占用不受日期限制。完整记录始于 '+stamp(data.since)+'，更早仅含上线时留存的文件。'+(data.incomplete?'部分记录写入失败。':'');
+  if (data.usernames_unavailable) $('note').textContent += ' 用户名暂时无法读取，请稍后刷新。';
   $('storage').replaceChildren();
   metric('storage','图床实时占用 · 上限 '+size(data.capacity),size(data.used),data.used,data.capacity);
   drawCloud(data.cloud,data.guard);
